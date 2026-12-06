@@ -1166,6 +1166,8 @@ struct Options {
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
     /// 2 = the decode windows too: stage 0 runs window K+1 speculatively while stage 1 verifies window K (rolled back
     /// when K is not accepted as guessed).  0 = off (the stages take turns).
+    /// 3 (opt-in, measurement) = 2 with a third decode window in flight: window K+2 runs on the front stages behind K+1,
+    /// with K+1 committed there speculatively as K is for K+1 (a third verifier, hand-off and GDN snapshot per stage).
     /// -1 (not asked for) = 2 on gfx12 (HIP) layer splits of 3 or more stages, else 0; --pipeline-windows N asks for it.
     int pipeline_windows = -1;
     /// A layer split: each card keeps the dense weights of its own layers only (the rest of the model's are another
@@ -1786,6 +1788,7 @@ struct GpuStage {
     int32_t* d_res = nullptr;                            ///< the residency table on its device
     strata::core::Verifier ver;
     strata::core::Verifier ver_b;                        ///< --pipeline-windows: the odd windows' verifier
+    strata::core::Verifier ver_c;                        ///< --pipeline-windows 3: the third slot's verifier (seq % 3 == 2)
     strata::prefill::Prefill sp;
     cudaStream_t adapt_stream = nullptr;
     cudaEvent_t adapt_ev = nullptr;
@@ -1963,8 +1966,9 @@ double drive_read_gbps(const std::string& path, std::string& why) {
 
 // --pipeline-windows: what the watchdog prints about the pipelined decode loop (set while it runs)
 struct PlDiag {
-    strata::core::Verifier* v[2][2] = {};
+    strata::core::Verifier* v[2][3] = {};
     std::atomic<int> a_seq{0}, a_bits{0}, b_bits{0}, d_bits{0}, chain_kind{0}, doomed{0}, ending{0}, chain_live{0};
+    std::atomic<int> depth3{0}, c_bits{0}, d2_bits{0};   // --pipeline-windows 3: the third window and the second doomed one
     std::atomic<long long> iters{0};
 };
 PlDiag g_pl_diag;
@@ -1980,9 +1984,13 @@ void pl_diag_print(std::FILE* f) {
                     "S1-launched S1-done); chain kind %d live %d; doomed %d ending %d\n", d.iters.load(), d.a_seq.load(),
                  bits(d.a_bits.load(), ba), bits(d.b_bits.load(), bb), bits(d.d_bits.load(), bd), d.chain_kind.load(),
                  d.chain_live.load(), d.doomed.load(), d.ending.load());
-    const char* names[2][2] = {{"stage 0 even", "stage 0 odd"}, {"stage 1 even", "stage 1 odd"}};
+    if (d.depth3.load() != 0) {
+        char bc[16], bd2[16];
+        std::fprintf(f, "  pipelined loop (depth 3): C [%s] D2 [%s]\n", bits(d.c_bits.load(), bc), bits(d.d2_bits.load(), bd2));
+    }
+    const char* names[2][3] = {{"stage 0 even", "stage 0 odd", "stage 0 slot 2"}, {"stage 1 even", "stage 1 odd", "stage 1 slot 2"}};
     for (int st = 0; st < 2; ++st)
-        for (int par = 0; par < 2; ++par)
+        for (int par = 0; par < 3; ++par)
             if (d.v[st][par] != nullptr) d.v[st][par]->diag_pipelined(f, names[st][par]);
 }
 
@@ -4292,7 +4300,7 @@ int main(int argc, char** argv) {
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
-        else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
+        else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(3, std::atoi(next("--pipeline-windows"))));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
@@ -7138,8 +7146,9 @@ int main(int argc, char** argv) {
     // 64 MiB left two RTX 5070 Ti under Linux short of it) and, with the decode pipelined, two copies of the first
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
-    const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
-    const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
+    // (--pipeline-windows 3: a third verifier per stage and a third GDN snapshot: both scaled)
+    const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? (o.pipeline_windows >= 3 ? 320 : 160) : 0;
+    const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? (o.pipeline_windows >= 3 ? 144 : 96) : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
         return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                         (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * sizeof(float);
@@ -9217,7 +9226,7 @@ int main(int argc, char** argv) {
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
                         const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
-                            : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
+                            : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? (o.pipeline_windows >= 3 ? 3 : 2) * (int64_t) gdn_snapshot_bytes(ss) : 0);
                         const int64_t room = (int64_t) strata::core::device_free_bytes() -
                                              ((((int64_t) o.vram_reserve_mib + pf_mib) << 20) + mtp_b + pipe_b);
                         cap_bytes = room > 0 ? (uint64_t) room : 0;
@@ -9457,10 +9466,11 @@ int main(int argc, char** argv) {
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
-        : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
+        : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? (o.pipeline_windows >= 3 ? 3 : 2) * (int64_t) gdn_snapshot_bytes(ss) : 0);
     if (pipe_first > 0)
         std::fprintf(stderr, "strata generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
-                             "(the second verifier%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
+                             "(the %s%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
+                     o.pipeline_windows >= 3 ? "second and third verifiers" : "second verifier",
                      o.pipeline_windows >= 2 ? ", the GDN snapshots" : "");
     // The MiB the prompt path's OWN buffers (no loan) take, which the cache sizing leaves out.  0.1.39's rule is
     // 160 + chunk * 680 / 1024 (~16 GiB at 24576 against ~2.4 GiB really allocated); STRATA_OWNED_PRICE=exact prices the
@@ -13692,11 +13702,16 @@ int main(int argc, char** argv) {
         const bool pipe = o.pipeline_windows > 0 && n_stages >= 2 && !split_same && (int) stages.size() == n_stages - 1;
         strata::core::Verifier ver_b;
         SplitDrive split_drive_b;
+        // --pipeline-windows 3 (opt-in): a third verifier per stage (slot 2: window seq goes to slot seq % 3) and a third
+        // hand-off, so a third decode window can be in flight.  pl_K: the verifiers per stage (2 for every other value)
+        const int pl_K = pipe && o.pipeline_windows >= 3 ? 3 : 2;
+        strata::core::Verifier ver_c;
+        SplitDrive split_drive_c;
         std::vector<cudaStream_t> pl_stream(pipe ? (size_t) n_stages : 0, nullptr);
-        // stage st's verifier of one parity (0: the even windows, 1: the odd ones)
+        // stage st's verifier of one parity (0: the even windows, 1: the odd ones; 2: --pipeline-windows 3's third slot)
         auto stage_ver_p = [&](int st, int par) -> strata::core::Verifier& {
-            if (st == 0) return par == 0 ? ver : ver_b;
-            return par == 0 ? stages[(size_t) st - 1]->ver : stages[(size_t) st - 1]->ver_b;
+            if (st == 0) return par == 0 ? ver : par == 1 ? ver_b : ver_c;
+            return par == 0 ? stages[(size_t) st - 1]->ver : par == 1 ? stages[(size_t) st - 1]->ver_b : stages[(size_t) st - 1]->ver_c;
         };
         if (pipe) {
             bool ok_p = true;
@@ -13707,7 +13722,7 @@ int main(int argc, char** argv) {
             }
             if (!ok_p) { std::fprintf(stderr, "strata serve: --pipeline-windows: stream creation failed\n"); return 1; }
             for (int st = 0; st < n_stages; ++st)
-                for (int par = 0; par < 2; ++par) {
+                for (int par = 0; par < pl_K; ++par) {
                     stage_ver_p(st, par).set_stream(pl_stream[(size_t) st]);
                     stage_ver_p(st, par).set_always_publish(true);
                 }
@@ -13965,6 +13980,46 @@ int main(int argc, char** argv) {
             }
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
+            if (pl_K == 3) {   // --pipeline-windows 3: the third slot's verifiers and hand-off, made as the odd ones'
+                std::vector<float*> hand_c((size_t) n_stages - 1, nullptr);
+                for (float*& h : hand_c) {
+                    float* hh = nullptr;
+                    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                        cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: --pipeline-windows 3: the third hand-off allocation failed\n");
+                        return 1;
+                    }
+                    std::memset(hh, 0, hb);
+                }
+                ver_c.set_stage(0, split_at[0], nullptr, hand_c[0]);
+                for (int st = 1; st < n_stages; ++st) {
+                    GpuStage& gs = *stages[(size_t) st - 1];
+                    const bool last = st + 1 == n_stages;
+                    gs.ver_c.set_stage(split_at[(size_t) st - 1], last ? -1 : split_at[(size_t) st], hand_c[(size_t) st - 1],
+                                       last ? nullptr : hand_c[(size_t) st]);
+                    const strata::core::OnDevice on(gs.dev);
+                    strata::core::VerifyHits vs;
+                    vs.d_res = gs.d_res;
+                    vs.h_res = host_res.empty() ? nullptr : host_res.data();
+                    vs.cache_base = gs.cache.device_slot(0);
+                    vs.blob = thits.blob;
+                    vs.slot_off = gs.cache.slot_offsets();
+                    vs.n_slots = gs.cache.slots();
+                    if (!gs.ver_c.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
+                        std::fprintf(stderr, "strata serve: --pipeline-windows 3: the third verifier on CUDA%d (stage %d): %s "
+                                             "(raise --vram-reserve-mib by ~200, or --pipeline-windows 2)\n",
+                                     gs.dev, st + 1, err.c_str());
+                        return 1;
+                    }
+                }
+                // (no peer binding: --peer-device turns --pipeline-windows off)
+                if (!ver_c.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+                    std::fprintf(stderr, "strata serve: --pipeline-windows 3: the third verifier on CUDA0 (the first card): "
+                                         "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 2)\n", err.c_str());
+                    return 1;
+                }
+                for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 2).set_next(&stage_ver_p(st + 1, 2), &split_drive_c);
+            }
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
@@ -14183,6 +14238,14 @@ int main(int argc, char** argv) {
                 stage_ver_p(st, 1).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
             }
         }
+        if (pipe && pl_K == 3) {   // --pipeline-windows 3: the third slot's pool routing, the same with its plans
+            split_drive_c = split_drive;
+            for (int st = 0; st < n_stages; ++st) {
+                split_drive_c.plan[st] = stage_ver_p(st, 2).plan_sink();
+                stage_ver_p(st, 2).set_split(o.spec_split);
+                stage_ver_p(st, 2).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+            }
+        }
         // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         const strata::core::PoolMultiFn invariant_win_pool_fn = n_stages > 1 ? &drive_pool_split_invariant : &drive_pool_multi_invariant;
@@ -14204,9 +14267,9 @@ int main(int argc, char** argv) {
             int dev = 0;
             size_t bytes = 0;
             void* state = nullptr;            // the stage's GDN state (its session's)
-            float* buf[2] = {nullptr, nullptr};
+            float* buf[3] = {nullptr, nullptr, nullptr};   // [2]: --pipeline-windows 3 only
             cudaStream_t side = nullptr;
-            cudaEvent_t pre[2] = {nullptr, nullptr}, ev[2] = {nullptr, nullptr};
+            cudaEvent_t pre[3] = {nullptr, nullptr, nullptr}, ev[3] = {nullptr, nullptr, nullptr};
         };
         const int pl_nf = pipe ? n_stages - 1 : 0;   // the front stages
         std::vector<PlSnap> pl_snaps((size_t) pl_nf);
@@ -14232,7 +14295,8 @@ int main(int argc, char** argv) {
                 if (pl_snap_overlap) {
                     bool ok_s = cudaMalloc((void**) &sn.buf[1], sn.bytes) == cudaSuccess &&
                                 cudaStreamCreateWithFlags(&sn.side, cudaStreamNonBlocking) == cudaSuccess;
-                    for (int i = 0; i < 2 && ok_s; ++i)
+                    if (ok_s && pl_K == 3) ok_s = cudaMalloc((void**) &sn.buf[2], sn.bytes) == cudaSuccess;   // --pipeline-windows 3
+                    for (int i = 0; i < pl_K && ok_s; ++i)
                         ok_s = cudaEventCreateWithFlags(&sn.pre[i], cudaEventDisableTiming) == cudaSuccess &&
                                cudaEventCreateWithFlags(&sn.ev[i], cudaEventDisableTiming) == cudaSuccess;
                     if (!ok_s) {
@@ -14243,15 +14307,23 @@ int main(int argc, char** argv) {
             }
         }
         if (pipe)
-            std::fprintf(stderr, "strata serve: --pipeline-windows %d: two verifiers per stage, %d stages overlap across "
-                                 "windows%s\n", o.pipeline_windows, n_stages,
+            std::fprintf(stderr, "strata serve: --pipeline-windows %d: %s verifiers per stage, %d stages overlap across "
+                                 "windows%s\n", o.pipeline_windows, pl_K == 3 ? "three" : "two", n_stages,
                          !pl_snap_ok ? "" : pl_snap_overlap ? " (decode too; the GDN snapshots beside the window)"
                                                             : " (decode too; the GDN snapshot on the critical path)");
+        if (pipe && pl_K == 3)
+            std::fprintf(stderr, "strata serve: --pipeline-windows 3: %s\n",
+                         pl_snap_ok && pl_snap_overlap
+                             ? "a third decode window in flight (C behind B on the front stages, B committed there speculatively; opt-in, measurement)"
+                             : "no third decode window (it needs the GDN snapshots beside the window): the decode keeps two in flight");
         // the verifiers by [stage][parity] - the first stage and the LAST (stage 1 of a two-stage split; the decode loop
         // reaches the middle stages through stage_ver_p) - their pool routing, and the drafter's events (in a pipelined
         // prompt read, a stage-1 window waits until the drafter has read the rows of the same parity's previous window)
-        strata::core::Verifier* PV[2][2] = {{&ver, &ver_b}, {pipe ? &stages.back()->ver : nullptr, pipe ? &stages.back()->ver_b : nullptr}};
-        SplitDrive* PSD[2] = {&split_drive, &split_drive_b};
+        // ([..][2]: --pipeline-windows 3's third slot, null otherwise)
+        strata::core::Verifier* PV[2][3] = {{&ver, &ver_b, pl_K == 3 ? &ver_c : nullptr},
+                                            {pipe ? &stages.back()->ver : nullptr, pipe ? &stages.back()->ver_b : nullptr,
+                                             pipe && pl_K == 3 ? &stages.back()->ver_c : nullptr}};
+        SplitDrive* PSD[3] = {&split_drive, &split_drive_b, &split_drive_c};
         cudaEvent_t pl_mtp_ev[2] = {nullptr, nullptr};
         bool pl_mtp_live[2] = {false, false};
         bool pl_prepared = false;
@@ -14259,7 +14331,7 @@ int main(int argc, char** argv) {
         auto pl_prepare = [&](std::string& e) -> bool {
             if (pl_prepared) return true;
             for (int st = 0; st < n_stages; ++st)
-                for (int par = 0; par < 2; ++par) {
+                for (int par = 0; par < pl_K; ++par) {
                     strata::core::Verifier& v = stage_ver_p(st, par);
                     const strata::core::OnDevice on(v.device());
                     if (!v.capture_all(e)) return false;
@@ -14284,7 +14356,7 @@ int main(int argc, char** argv) {
             for (int round = 0; round < 10000000; ++round) {
                 bool any = false;
                 for (int st = 0; st < n_stages && pipe; ++st)
-                    for (int par = 0; par < 2; ++par) {
+                    for (int par = 0; par < pl_K; ++par) {
                         strata::core::Verifier& v = stage_ver_p(st, par);
                         if (!v.in_flight()) continue;
                         any = true;
@@ -15567,6 +15639,7 @@ int main(int argc, char** argv) {
             drive.d.pcie_num = num_of(nf);
             split_drive.pcie_num[0] = drive.d.pcie_num;
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
+            split_drive_c.pcie_num[0] = drive.d.pcie_num;
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 if (!(gs.link_gbps > 0.0)) continue;
@@ -15574,6 +15647,7 @@ int main(int argc, char** argv) {
                                    pcie_pool_k(rate) * rate) * 20.0) / 20.0));
                 split_drive.pcie_num[st] = num_of(gs.pcie_frac);
                 split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
+                split_drive_c.pcie_num[st] = split_drive.pcie_num[st];
                 std::fprintf(stderr, "strata serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
                              gs.link_gbps, gs.pcie_frac);
             }
@@ -15589,6 +15663,7 @@ int main(int argc, char** argv) {
             drive.d.pcie_num = std::max(0, std::min(256, (int) (f * 256.0 + 0.5)));
             split_drive.pcie_num[0] = drive.d.pcie_num;
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
+            split_drive_c.pcie_num[0] = drive.d.pcie_num;
         };
         // the serial windows of one GPU, where the pool can admit (expert_pool_dispatch_multi's fetch_on)
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
@@ -20970,7 +21045,7 @@ int main(int argc, char** argv) {
                     const size_t nr = std::fread(buf, 1, sizeof buf - 1, f);
                     std::fclose(f);
                     buf[nr] = 0;
-                    if (const char* q = std::strstr(buf, "pw=")) pl_pw = std::max(0, std::min(2, std::atoi(q + 3)));
+                    if (const char* q = std::strstr(buf, "pw=")) pl_pw = std::max(0, std::min(pl_K == 3 ? 3 : 2, std::atoi(q + 3)));
                     if (const char* q = std::strstr(buf, "theta=")) pl_theta = (float) std::atof(q + 6);
                     if (const char* q = std::strstr(buf, "hit=")) {
                         pl_hit_min = (float) std::atof(q + 4);
@@ -22137,12 +22212,14 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
-            if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
+            if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err)) ||
+                (pipe && pl_K == 3 && !ver_c.set_logit_bias(req_bias, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
+            if (pipe && pl_K == 3) ver_c.set_sampling(req_sp);   // (--pipeline-windows 3: and the third slot's)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
@@ -22165,6 +22242,7 @@ int main(int argc, char** argv) {
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
+            if (pipe && pl_K == 3) for (int st = 0; st < split_drive.n; ++st) split_drive_c.pcie_num[st] = split_drive.pcie_num[st];
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             // #4590: the repeat / frequency / presence penalties count the tokens this reply has written, not the prompt's last
             // tokens (the prompt's own numbers and quoted answers were penalised, and a conversation whose last turn asks for
@@ -22175,6 +22253,7 @@ int main(int argc, char** argv) {
             static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+            if (pipe && pl_K == 3) ver_c.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
             tr("prompt start", n - 1);
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
@@ -22544,6 +22623,10 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                // --pipeline-windows 3 (opt-in): a third window (C) in flight behind B on the front stages.  Window seq
+                // uses the verifiers, hand-offs and GDN snapshots of slot seq % 3 (seq & 1 otherwise, as before)
+                const bool k3 = pl_K == 3 && pl_pw >= 3 && pl_snap_overlap;
+                auto wslot = [k3](int seq) { return k3 ? seq % 3 : seq & 1; };
                 struct PW {
                     int T = 0, seq = 0;
                     int64_t p = 0;
@@ -22567,11 +22650,15 @@ int main(int argc, char** argv) {
                     int cidx = -1;
                     int32_t c_tok0 = -1;
                     bool c_ok = false;
+                    // --pipeline-windows 3: stage 0's ple_prev before its predecessor's speculative commit there (set at
+                    // its own speculative launch on stage 0), made as a C, launched as a C
+                    int32_t ple0[2] = {-1, -1};
+                    bool c3 = false, c3l = false;
                 };
                 // front stage `st`'s verifier of w's parity, and the last stage's
-                auto VF = [&](int st, const PW& w) -> strata::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
-                auto V1 = [&](const PW& w) -> strata::core::Verifier& { return *PV[1][w.seq & 1]; };
-                auto SDf = [&](const PW& w) { return (void*) PSD[w.seq & 1]; };
+                auto VF = [&](int st, const PW& w) -> strata::core::Verifier& { return stage_ver_p(st, wslot(w.seq)); };
+                auto V1 = [&](const PW& w) -> strata::core::Verifier& { return *PV[1][wslot(w.seq)]; };
+                auto SDf = [&](const PW& w) { return (void*) PSD[wslot(w.seq)]; };
                 const float theta = pl_theta, hit_min = pl_hit_min;
                 const bool lazy = pl_lazy, lookup_run = pl_run;
                 const int force_miss = pl_force_miss;
@@ -22602,7 +22689,7 @@ int main(int argc, char** argv) {
                     PlSnap& sn = pl_snaps[(size_t) st];
                     const strata::core::OnDevice on(sn.dev);
                     cudaStream_t cs = pl_stream[(size_t) st];
-                    const int q = seq & 1;
+                    const int q = wslot(seq);
                     return cudaEventRecord(sn.pre[q], cs) == cudaSuccess &&
                            cudaStreamWaitEvent(sn.side, sn.pre[q], 0) == cudaSuccess &&
                            cudaMemcpyAsync(sn.buf[q], sn.state, sn.bytes, cudaMemcpyDeviceToDevice, sn.side) == cudaSuccess &&
@@ -22610,13 +22697,19 @@ int main(int argc, char** argv) {
                            (cudaStreamQuery(sn.side), true);
                 };
                 PW A, B, D;              // A: the oldest window not verified; B: the next; D: a wrong speculative window
+                PW C, D2;                // --pipeline-windows 3: the window after B; D2: a wrong C (doomed with D)
                 bool doomed = false;     // D still runs: when it finishes, stage 0 goes back to undo_w's real commit
                 PW undo_w;
                 int undo_keep = 0;
                 int32_t undo_ple[2] = {-1, -1};
                 int chain_kind = 0;      // 1: after an on-path verdict (A's drafts forced); 2: fresh (A's drafts from it)
+                                         // 3 (--pipeline-windows 3): after an on-path verdict with B in flight (A's drafts
+                                         // and all of B's tokens forced): its outputs past them are C
                 bool early_used = false;
                 bool b_done = false;     // B has been made from the chain in flight
+                bool c_done = true;      // --pipeline-windows 3: C has been made (or cannot be) from the chain in flight
+                int c_base = -1;         // --pipeline-windows 3: C's row 0 in the chain in flight (-1: none)
+                int64_t pl_c_made = 0, pl_c_spec = 0, pl_c_on = 0, pl_c_chains = 0;   // --pipeline-windows 3's counts
                 int chain_n = 0;
                 int64_t pl_spec = 0, pl_on = 0, pl_undo = 0, pl_gate = 0, pl_fm = 0;
                 int64_t pl_chains = 0, pl_steps = 0;   // the drafter's chains and the outputs they were asked for
@@ -22626,6 +22719,7 @@ int main(int argc, char** argv) {
                 // here), the chain's guess of B's bonus is kept when B's chain has ended, and at B's own verdict (B on the
                 // path, now A) it is scored against B's real bonus.  The tokens are the loop's own.
                 static const bool pl_d3 = [] { const char* v = std::getenv("STRATA_PIPELINE_DEPTH3_STATS"); return v != nullptr && v[0] == '1'; }();
+                const bool d3st = pl_d3 && !k3;   // (the statistics model two windows in flight: not beside a real third)
                 int64_t d3_scored = 0, d3_on = 0, d3_short = 0, d3_tok = 0, d3_next_n = 0;
                 double d3_ms_on = 0.0;   // the window after each such one (the one a third window would have been): its
                 bool d3_pending = false; // time from the verdict before and its tokens
@@ -22678,7 +22772,7 @@ int main(int argc, char** argv) {
                     // its remaining layers, so it frees stage 0 and the pool sooner (its rows are discarded and the
                     // undo restores everything it wrote).  STRATA_PIPELINE_DOOM_SKIP=0: served in full.
                     static const bool doom_skip = [] { const char* e = pipe_dbg_env("STRATA_PIPELINE_DOOM_SKIP"); return e == nullptr || std::atoi(e) != 0; }();
-                    const bool skip = doom_skip && doomed && &w == &D;
+                    const bool skip = doom_skip && doomed && (&w == &D || &w == &D2);
                     if (v.service(skip ? nullptr : &drive_pool_split, SDf(w), err) < 0) return false;
                     if (v.done(err)) {
                         if (!v.pl_finish(nullptr, err)) return false;
@@ -22716,6 +22810,29 @@ int main(int argc, char** argv) {
                     if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
                     B.ready = true;
                     B.made = true;
+                };
+                // --pipeline-windows 3: C from the chain's outputs: its row 0 (the guess of B's bonus) at index `base`, its
+                // drafts follow.  p_on: the chance that A and B are on the path and C's row 0 is B's bonus (the gate's);
+                // p_cond: the same given A's verdict was on the path (the gate's table row: C is scored when it is B)
+                auto make_c = [&](const int32_t* oc, const float* op, int base, int avail, float p_on, float p_cond) {
+                    C = PW{};
+                    if (base >= avail || !B.made) return;
+                    C.seq = B.seq + 1;
+                    C.p = B.p + B.T;
+                    C.tok[0] = oc[base];
+                    C.T = t_rule(op, base + 1, avail);
+                    for (int i = 1; i < C.T; ++i) {
+                        C.tok[i] = oc[base + i];
+                        C.prob[i - 1] = op[base + i];
+                    }
+                    C.p_on = p_on;
+                    C.row = cal_row(p_cond, false);
+                    C.go = gate_pass(C.p_on, false);
+                    if (force_miss > 0 && ++pl_fm % force_miss == 0) C.tok[0] = C.tok[0] == 0 ? 1 : 0;
+                    C.ready = true;
+                    C.made = true;
+                    C.c3 = true;
+                    ++pl_c_made;
                 };
                 // events after all the work both stages' streams hold now, and whether they have passed
                 std::vector<cudaEvent_t> fence_ev((size_t) n_stages, nullptr), exch_ev((size_t) n_stages, nullptr);
@@ -22777,7 +22894,8 @@ int main(int argc, char** argv) {
                 };
                 // --adapt-async: the asynchronous tier beside the windows (see adapt_tick).  A stage is idle when neither
                 // of its verifiers has a window in flight (a commit or a snapshot copy waits on nothing of the host's)
-                if (ajob) a_pl_idle = [&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight(); };
+                if (ajob) a_pl_idle = [&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight() &&
+                                                         (PV[st][2] == nullptr || !PV[st][2]->in_flight()); };
                 double a_poll_ms = 0.0;
                 auto pl_adapt = [&]() -> bool {   // the blocking tier (--adapt-async 0)
                     if (pl_adapt_thr.joinable() && pl_adapt_done.load()) {
@@ -22839,7 +22957,8 @@ int main(int argc, char** argv) {
                 };
                 const Clock::time_point pl_t0 = Clock::now();
                 for (int st = 0; st < 2; ++st)
-                    for (int par = 0; par < 2; ++par) g_pl_diag.v[st][par] = PV[st][par];
+                    for (int par = 0; par < 3; ++par) g_pl_diag.v[st][par] = PV[st][par];
+                g_pl_diag.depth3.store(k3 ? 1 : 0, std::memory_order_relaxed);
                 strata::core::diag_pipeline_fn().store(&pl_diag_print);
                 auto pw_bits = [](const PW& w) {
                     return (w.ready ? 1 : 0) | (w.launched ? 2 : 0) | (w.finished ? 4 : 0) | (w.com != 0 ? 8 : 0) |
@@ -22870,6 +22989,10 @@ int main(int argc, char** argv) {
                     g_pl_diag.chain_live.store(mtp.chain_live() ? 1 : 0, std::memory_order_relaxed);
                     g_pl_diag.doomed.store(doomed ? 1 : 0, std::memory_order_relaxed);
                     g_pl_diag.ending.store(ending ? 1 : 0, std::memory_order_relaxed);
+                    if (k3) {
+                        g_pl_diag.c_bits.store(pw_bits(C), std::memory_order_relaxed);
+                        g_pl_diag.d2_bits.store(pw_bits(D2), std::memory_order_relaxed);
+                    }
                     // ---- --adapt-async: the round in flight moves on between verdicts too (at most every 0.5 ms)
                     if (ajob && astate != AState::Idle) {
                         const double t = ms_now();
@@ -22880,6 +23003,7 @@ int main(int argc, char** argv) {
                     }
                     // ---- every window in flight served
                     if ((doomed && !pump0(D)) || !pump0(A) || !pump0(B)) return die(err);
+                    if (k3 && ((doomed && !pump0(D2)) || !pump0(C))) return die(err);
                     if (A.s1 && !A.s1_done) {
                         strata::core::Verifier& v = V1(A);
                         if (v.service(&drive_pool_split, SDf(A), err) < 0) return die(err);
@@ -22902,13 +23026,15 @@ int main(int argc, char** argv) {
                     if (drive.d.failed) return die(drive.d.fail ? drive.d.fail : "the expert pool failed");
                     // ---- a wrong speculative window has stopped (it is launched on no further stage once doomed):
                     // every front stage it ran on back to the verified window's real commit
-                    if (doomed && !D.fl) {
+                    // (--pipeline-windows 3: D2, a wrong C, has stopped too; undo_w's snapshot is from before its own
+                    // commit, so restoring it also drops B's speculative commit on the stages C ran on)
+                    if (doomed && !D.fl && !(k3 && D2.fl)) {
                         for (int st = 0; st < pl_nf; ++st) {
                             if ((undo_w.com & (1u << st)) == 0) continue;
                             PlSnap& sn = pl_snaps[(size_t) st];
                             {
                                 const strata::core::OnDevice on(sn.dev);
-                                if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
+                                if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? wslot(undo_w.seq) : 0], sn.bytes,
                                                     cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess)
                                     return die("restoring the GDN snapshot failed");
                             }
@@ -22919,6 +23045,7 @@ int main(int argc, char** argv) {
                             if (undo_keep > 0 && !VF(st, undo_w).pl_commit_async(undo_keep, err)) return die(err);   // 0: the window was dropped (stop_skip)
                         }
                         doomed = false;
+                        if (k3) D2 = PW{};
                         ++pl_undo;
                         tre("U", undo_w.seq, undo_keep);
                     }
@@ -23023,6 +23150,10 @@ int main(int argc, char** argv) {
                                 float pa = a_whole();
                                 if (pa < 0.0f) { pa = 0.0f; ++pl_disagree; }
                                 if (!A.sfx) make_b(oc, op, base, k, pa);   // a lookup window's bonus is not the chain's
+                                if (k3) {   // --pipeline-windows 3: C follows B in the same outputs (none behind a lookup's)
+                                    c_done = A.sfx || !B.made || B.lk;
+                                    c_base = c_done ? -1 : base + B.T;
+                                }
                                 // stage B now (its PLE rows from the tokens before it as they will be once A is
                                 // committed whole), so its launch behind A is only the graph launch (never while a
                                 // rollback is pending: B's verifier is the one the undo commit reads)
@@ -23036,6 +23167,62 @@ int main(int argc, char** argv) {
                                 if (pl_log)
                                     std::fprintf(stderr, "strata pipeline: chain %d for p=%lld T=%d: B T=%d p_on %.3f (%d "
                                                          "outputs)\n", chain_kind, (long long) A.p, A.T, B.T, B.p_on, k);
+                            }
+                        }
+                        // ---- --pipeline-windows 3: C from the same chain once its size is decided (its row 0 is the
+                        // guess of B's bonus; a draft below spec_min_p, S_mtp - 1 drafts or the chain's end decide it)
+                        if (k3 && b_done && !c_done) {
+                            bool decided_c = c_base < 0 || r == 1 || k >= c_base + S_mtp;
+                            if (!decided_c && k > c_base + 1 && req_spec_min_p > 0.0)
+                                for (int j = c_base + 1; j < k; ++j)
+                                    if (op[j] < (float) req_spec_min_p) { decided_c = true; break; }
+                            if (decided_c) {
+                                c_done = true;
+                                if (c_base >= 0 && c_base < k && B.made && !B.lk) {
+                                    float p_full = 0.0f, p_cond = 0.0f;
+                                    if (chain_kind == 3 && pl_agree) {
+                                        // forced through A's drafts and B's tokens: the drafter's own picks there, from A's
+                                        // verified predecessor; any disagreement makes C's chance 0
+                                        bool agree = true;
+                                        float pa = 1.0f, pr = 1.0f, pd = 1.0f;
+                                        for (int i = 0; i + 1 < A.T; ++i) {
+                                            if (oc[i] != A.tok[i + 1]) agree = false;
+                                            pa *= op[i];
+                                        }
+                                        if (oc[A.T - 1] != B.tok[0]) agree = false;   // B's row 0: A's bonus
+                                        pr = op[A.T - 1];
+                                        for (int i = 1; i < B.T; ++i) {
+                                            if (oc[A.T - 1 + i] != B.tok[i]) agree = false;
+                                            pd *= op[A.T - 1 + i];
+                                        }
+                                        if (agree) {
+                                            p_full = pa * pr * pd * op[c_base];
+                                            p_cond = pd * op[c_base];
+                                        }
+                                    } else {
+                                        // B's drafts are the chain's own picks (or, kind 3 with STRATA_PIPELINE_AGREE=0, the
+                                        // chain that made B): their probabilities, on B's own estimate
+                                        float pd = 1.0f;
+                                        for (int i = 0; i + 1 < B.T; ++i) pd *= B.prob[i];
+                                        p_full = B.p_on * pd * op[c_base];
+                                        p_cond = pd * op[c_base];
+                                    }
+                                    make_c(oc, op, c_base, k, p_full, p_cond);
+                                    // stage C now (its PLE rows from the tokens before it as they will be once A and B are
+                                    // committed), as B is staged (never while a rollback is pending)
+                                    if (C.ready && C.go && pl_prestage && !VF(0, C).in_flight() && !doomed) {
+                                        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                                        if ((A.com & 1u) == 0)
+                                            for (int i = 0; i < A.T; ++i) { prev[0] = prev[1]; prev[1] = A.tok[i]; }
+                                        if ((B.com & 1u) == 0)
+                                            for (int i = 0; i < B.T; ++i) { prev[0] = prev[1]; prev[1] = B.tok[i]; }
+                                        if (!VF(0, C).prestage(C.T, C.tok, C.p, prev, err)) return die(err);
+                                    }
+                                    if (C.made) tre("CC", C.seq, chain_kind, (int) (1000.0f * C.p_on));
+                                    if (pl_log && C.made)
+                                        std::fprintf(stderr, "strata pipeline: chain %d: C p=%lld T=%d p_on %.3f (row 0 at output %d of %d)\n",
+                                                     chain_kind, (long long) C.p, C.T, C.p_on, c_base, k);
+                                }
                             }
                         }
                         if (r == 1 && !more) chain_kind = 0;
@@ -23067,7 +23254,7 @@ int main(int argc, char** argv) {
                             cudaStream_t cs = pl_stream[(size_t) st];
                             {
                                 const strata::core::OnDevice on(sn.dev);
-                                if (pl_snap_overlap ? cudaStreamWaitEvent(cs, sn.ev[A.seq & 1], 0) != cudaSuccess
+                                if (pl_snap_overlap ? cudaStreamWaitEvent(cs, sn.ev[wslot(A.seq)], 0) != cudaSuccess
                                                     : cudaMemcpyAsync(sn.buf[0], sn.state, sn.bytes,
                                                                       cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
                                     return die("the GDN snapshot failed");
@@ -23075,6 +23262,10 @@ int main(int argc, char** argv) {
                             if (st == 0) {
                                 undo_ple[0] = ss.ple_prev[0];
                                 undo_ple[1] = ss.ple_prev[1];
+                                if (k3) {
+                                    B.ple0[0] = ss.ple_prev[0];
+                                    B.ple0[1] = ss.ple_prev[1];
+                                }
                             }
                             if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
                                 !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
@@ -23089,6 +23280,41 @@ int main(int argc, char** argv) {
                             tre("L0", B.seq, B.T, 10 + st);
                         } else {
                             B.ready = false;   // not worth it: A's verdict decides the next window
+                            ++pl_gate;
+                        }
+                    }
+                    // ---- --pipeline-windows 3: C, speculatively, one stage behind B.  On each stage B is committed there
+                    // (its snapshot taken first) right before C launches, as A is before B
+                    if (k3 && C.ready && !C.fl && C.fr < pl_nf && C.fr < pl_spec_depth && B.launched && B.fr > C.fr && !doomed) {
+                        const int st = C.fr;
+                        if (st > 0 || (C.go && C.p + C.T <= o.max_context)) {
+                            if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
+                            PlSnap& sn = pl_snaps[(size_t) st];
+                            cudaStream_t cs = pl_stream[(size_t) st];
+                            {
+                                const strata::core::OnDevice on(sn.dev);
+                                if (cudaStreamWaitEvent(cs, sn.ev[wslot(B.seq)], 0) != cudaSuccess)
+                                    return die("the GDN snapshot failed");
+                            }
+                            if (st == 0) {
+                                C.ple0[0] = ss.ple_prev[0];
+                                C.ple0[1] = ss.ple_prev[1];
+                            }
+                            if (!VF(st, B).pl_commit_async(B.T, err) || !snap_take(st, C.seq) ||
+                                !VF(st, C).pl_launch(C.T, C.tok, C.p, err))
+                                return die(err.empty() ? std::string("the GDN snapshot failed") : err);
+                            B.com |= 1u << st;
+                            C.fl = true;
+                            if (st == 0) {
+                                C.launched = true;
+                                C.spec = true;
+                                C.c3l = true;
+                                ++pl_spec;
+                                ++pl_c_spec;
+                            }
+                            tre("L0", C.seq, C.T, 20 + st);
+                        } else {
+                            C.ready = false;   // not worth it: B's verdict decides the window after it
                             ++pl_gate;
                         }
                     }
@@ -23109,7 +23335,7 @@ int main(int argc, char** argv) {
                         if (mtp.chain_poll(err) < 0) return die(err);
                     if (chain_kind != 0 && !B.launched && !B.made) B = PW{};
                     chain_kind = 0;
-                    if (pl_d3 && B.made && !B.lk && !B.sfx && B.cidx >= 0 && !B.c_ok) {
+                    if (d3st && B.made && !B.lk && !B.sfx && B.cidx >= 0 && !B.c_ok) {
                         if (B.cidx < chain_n) { B.c_tok0 = mtp.chain_tok()[B.cidx]; B.c_ok = true; }
                         else ++d3_short;
                     }
@@ -23134,8 +23360,14 @@ int main(int argc, char** argv) {
                                 D = B;
                                 undo_w = A;
                                 undo_keep = 0;
+                                if (k3) {   // C (if launched) is dropped with B; stage 0's PLE as before A's commit
+                                    undo_ple[0] = B.ple0[0];
+                                    undo_ple[1] = B.ple0[1];
+                                    D2 = C.launched ? C : PW{};
+                                }
                             }
                             B = PW{};
+                            if (k3) C = PW{};
                             ending = true;
                             continue;
                         }
@@ -23166,13 +23398,13 @@ int main(int argc, char** argv) {
                     else if (stop_req.load()) finish = "cancel";
                     const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
                     const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
-                    if (pl_d3 && d3_pending) {   // the window a third one in flight would have started early
+                    if (d3st && d3_pending) {   // the window a third one in flight would have started early
                         d3_pending = false;
                         ++d3_next_n;
                         d3_tok += a + 1;
                         d3_ms_on += ms_now() - last_verdict;
                     }
-                    if (pl_d3 && A.spec && A.c_ok && !nf) {   // A was a B on the path: would its successor's guess be too
+                    if (d3st && A.spec && A.c_ok && !nf) {   // A was a B on the path: would its successor's guess be too
                         ++d3_scored;
                         if (a == A.T - 1 && A.c_tok0 == outp[(size_t) A.T - 1]) {
                             ++d3_on;
@@ -23215,8 +23447,10 @@ int main(int argc, char** argv) {
                     p = A.p + a + 1;
                     pcie_auto_step(req_pcie_frac);   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
                     if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
+                    bool c_next = false;   // --pipeline-windows 3: C becomes B (the chain is forced through it)
                     if (on && !last) {
                         ++pl_on;
+                        if (k3 && B.c3l) ++pl_c_on;   // B was launched as a C
                         // A lookup's continuation (B) was on the path: the window behind it comes from the same lookup -
                         // what followed the earlier occurrence, past B's drafts - and waits for no chain, so a copied
                         // stretch runs window behind window, each as long as a lookup window may be.  The drafter only
@@ -23241,18 +23475,52 @@ int main(int argc, char** argv) {
                                 nB.made = true;
                             }
                         }
+                        if (k3) {
+                            c_done = true;
+                            c_base = -1;
+                            // C (made, launched or worth launching) is the next B (never behind a lookup's B); a C the gate
+                            // holds is dropped, and B and C come from a chain forced through A's drafts (kind 1)
+                            c_next = !nB.made && C.made && (C.launched || (C.ready && C.go));
+                        }
                         if (nB.made) {
                             if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
                             chain_kind = 0;
                             b_done = true;
                             ++pl_runs;
                             tre("CD", B.seq, 3, (int) (1000.0f * nB.p_on));
+                        } else if (c_next) {
+                            // --pipeline-windows 3: the chain over A forced through B's drafts and all of C's tokens (B and
+                            // C are the next A and B): its outputs past them are the next C's row 0 (the guess of C's
+                            // bonus) and its drafts, as many as the chain's cap leaves (none: no C behind this one)
+                            mtp.set_source_R(V1(A).final_R(0));
+                            const int cap = strata::kernels::kVerifyNarrowT - 1;   // the outputs a chain has graphs for
+                            int32_t frc[16] = {};
+                            int n_frc = 0;
+                            for (int i = 1; i < B.T; ++i) frc[n_frc++] = B.tok[i];
+                            for (int i = 0; i < C.T; ++i) frc[n_frc++] = C.tok[i];
+                            if (n_frc < cap) {
+                                chain_n = std::min(cap, n_frc + S_mtp);
+                                c_base = n_frc;
+                                c_done = false;
+                            } else {   // no room: the round alone (the drafter's cells caught up for A)
+                                chain_n = 1;
+                                n_frc = 0;
+                            }
+                            ++pl_chains;
+                            ++pl_c_chains;
+                            pl_steps += chain_n;
+                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, frc, n_frc, chain_n, chain_n, err))
+                                return die(err);
+                            chain_kind = 3;
+                            tre("CL", A.seq, 3);
+                            b_done = true;
                         } else {
                             // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
                             mtp.set_source_R(V1(A).final_R(0));
                             // (lazy: the forced steps and B's row 0; the steps for its drafts follow if the gate would launch it)
                             chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
-                            if (pl_d3 && !lazy) chain_n = strata::kernels::kVerifyNarrowT - 1;   // (stats: the third window's guess)
+                            if (d3st && !lazy) chain_n = strata::kernels::kVerifyNarrowT - 1;   // (stats: the third window's guess)
+                            if (k3 && !lazy) chain_n = strata::kernels::kVerifyNarrowT - 1;   // (--pipeline-windows 3: room for C past B)
                             ++pl_chains;
                             pl_steps += chain_n;
                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
@@ -23260,6 +23528,10 @@ int main(int argc, char** argv) {
                             chain_kind = 1;
                             tre("CL", A.seq, 1);
                             b_done = false;
+                            if (k3) {   // B and then C from this chain (a C held by the gate is dropped)
+                                c_done = false;
+                                c_base = -1;
+                            }
                         }
                         early_used = false;
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
@@ -23268,6 +23540,10 @@ int main(int argc, char** argv) {
                             if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
                         A = B;
                         B = nB;
+                        if (k3) {
+                            if (c_next) B = C;
+                            C = PW{};
+                        }
                     } else {
                         // the front stages B never ran on take A's real commit now; those it did run on are undone
                         // (snapshot restored, the commit replayed) once it has stopped
@@ -23278,10 +23554,16 @@ int main(int argc, char** argv) {
                             D = B;
                             undo_w = A;
                             undo_keep = a + 1;
+                            if (k3) {   // C (if launched) is wrong too; stage 0's PLE as before A's speculative commit
+                                undo_ple[0] = B.ple0[0];
+                                undo_ple[1] = B.ple0[1];
+                                D2 = C.launched ? C : PW{};
+                            }
                         }
                         // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
                         // would finish it, and the other would wait for it forever)
                         B = PW{};
+                        if (k3) C = PW{};   // (D2 now, or dropped)
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
                             // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
@@ -23294,6 +23576,10 @@ int main(int argc, char** argv) {
                             tre("CL", A.seq, 2);
                             early_used = false;
                             b_done = false;
+                            if (k3) {   // A, B and then C from this chain
+                                c_done = false;
+                                c_base = -1;
+                            }
                             PW nA;
                             nA.seq = A.seq + 1;
                             nA.p = A.p + a + 1;
@@ -23325,6 +23611,8 @@ int main(int argc, char** argv) {
                 }
                 // the odd windows' counters and GPU profiles into the verifiers that report them
                 for (int st = 0; st < n_stages; ++st) stage_ver_p(st, 0).absorb_stats(stage_ver_p(st, 1));
+                if (pl_K == 3)   // (--pipeline-windows 3: the third slot's too)
+                    for (int st = 0; st < n_stages; ++st) stage_ver_p(st, 0).absorb_stats(stage_ver_p(st, 2));
                 if (!pl_adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -23338,13 +23626,18 @@ int main(int argc, char** argv) {
                     char gate_s[48];
                     if (theta >= 0.0f) std::snprintf(gate_s, sizeof gate_s, "theta %.2f", theta);
                     else std::snprintf(gate_s, sizeof gate_s, "hit %.2f", hit_min);
+                    char c3_s[160] = "";   // --pipeline-windows 3: the third windows (empty otherwise)
+                    if (k3)
+                        std::snprintf(c3_s, sizeof c3_s, "; depth 3: %lld C made, %lld C launched, %lld C on the path, "
+                                                         "%lld chains forced through two windows",
+                                      (long long) pl_c_made, (long long) pl_c_spec, (long long) pl_c_on, (long long) pl_c_chains);
                     std::fprintf(stderr, "strata pipeline: %lld windows in %.0f ms (%.2f ms/window): %lld speculative, %lld on "
                                          "the path, %lld rolled back, %lld below the gate (%s); %lld chains, %.2f outputs each%s; "
-                                         "%lld lookup-run windows\n",
+                                         "%lld lookup-run windows%s\n",
                                  (long long) dec_windows, pl_ms, avg(pl_ms, (double) dec_windows), (long long) pl_spec,
                                  (long long) pl_on, (long long) pl_undo, (long long) pl_gate, gate_s, (long long) pl_chains,
-                                 avg((double) pl_steps, (double) pl_chains), lazy ? " (lazy)" : "", (long long) pl_runs);
-                    if (pl_d3)
+                                 avg((double) pl_steps, (double) pl_chains), lazy ? " (lazy)" : "", (long long) pl_runs, c3_s);
+                    if (d3st)
                         std::fprintf(stderr, "strata pipeline depth3: %lld on-path windows scored (%lld unscored: chain too short); a third "
                                              "window would have been on the path behind %lld (%.1f%% of them, %.1f%% of all %lld windows); "
                                              "the windows after those: %.2f ms from the verdict before, %.2f tok\n",
