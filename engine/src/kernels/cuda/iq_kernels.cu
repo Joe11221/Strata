@@ -6820,7 +6820,17 @@ int exp_mode() {
         // layout in windows of 4+ tokens (sm75_down_em below).  STRATA_SM75_EXP=0 keeps the CUDA layout.
         // (off unless STRATA_SM75_PERF=1; STRATA_SM75_EXP=0 / 1 forces it off / on)
         const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
-        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 ? 8 : turing ? 4 : kExpModeDefault);
+        // Qwen4-35B-A3B (the q4_lite build, STRATA_Q4_OPT): mode 8 on Volta, Turing and sm_86 Ampere.  Its K-quant experts
+        // (UD-Q6_K_XL: Q6_K gate/up and down, n_ff 512) took the CUDA layout, whose down rows give each lane 2 of a row's
+        // 64 calls.  Measured on a 4-stage layer split (RTX 2080 Ti, RTX 3060, RTX 3060, Tesla V100; 10,20,30; MTP
+        // --spec 3; 4 slots; all experts resident), 6 decode prompts x 400 tokens, thinking off, temperature 0: serial
+        // windows 100.5-101.2 -> 115.0 tok/s median, and the greedy text of 10 fixed prompts identical to mode 0 (10/10);
+        // 16K prefill unchanged (3,025-3,046 -> 3,031).  Per card it was not measured.  STRATA_Q4_OPT=0,
+        // STRATA_EXP_MODE=0 or (Volta) STRATA_SM70_TABLE=0 keep the CUDA layout.
+        const bool q4_exp8 = strata::core::q4_opt_enabled() &&
+                             ((major == 7 && minor == 0 && !(sm70 != nullptr && std::atoi(sm70) == 0)) ||
+                              (major == 7 && minor == 5) || (major == 8 && minor == 6));
+        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 || q4_exp8 ? 8 : turing ? 4 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
 #endif
