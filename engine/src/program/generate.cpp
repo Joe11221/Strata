@@ -22562,6 +22562,11 @@ int main(int argc, char** argv) {
                     bool lk = false;       // its drafts are a lookup's (the suffix drafter's), though it was made as a B
                     bool sfx = false;      // a lookup window (the suffix drafter's drafts)
                     int sfx_match = 0;
+                    // STRATA_PIPELINE_DEPTH3_STATS=1 (measurement only): the chain output that would start the window
+                    // after this one (its index in the chain that made this window, its token once that chain ended)
+                    int cidx = -1;
+                    int32_t c_tok0 = -1;
+                    bool c_ok = false;
                 };
                 // front stage `st`'s verifier of w's parity, and the last stage's
                 auto VF = [&](int st, const PW& w) -> strata::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
@@ -22616,6 +22621,14 @@ int main(int argc, char** argv) {
                 int64_t pl_spec = 0, pl_on = 0, pl_undo = 0, pl_gate = 0, pl_fm = 0;
                 int64_t pl_chains = 0, pl_steps = 0;   // the drafter's chains and the outputs they were asked for
                 int64_t pl_runs = 0;                   // windows taken from a lookup behind its continuation (no chain)
+                // STRATA_PIPELINE_DEPTH3_STATS=1: how often a third window in flight would have been on the path.  The
+                // chain behind an on-path verdict runs to the chain's cap (the outputs past the next window are only read
+                // here), the chain's guess of B's bonus is kept when B's chain has ended, and at B's own verdict (B on the
+                // path, now A) it is scored against B's real bonus.  The tokens are the loop's own.
+                static const bool pl_d3 = [] { const char* v = std::getenv("STRATA_PIPELINE_DEPTH3_STATS"); return v != nullptr && v[0] == '1'; }();
+                int64_t d3_scored = 0, d3_on = 0, d3_short = 0, d3_tok = 0, d3_next_n = 0;
+                double d3_ms_on = 0.0;   // the window after each such one (the one a third window would have been): its
+                bool d3_pending = false; // time from the verdict before and its tokens
                 std::vector<int32_t> outp(8, 0);
                 bool ending = false;
                 A.T = 1;
@@ -22697,6 +22710,7 @@ int main(int argc, char** argv) {
                         B.prob[i - 1] = op[base + i];
                     }
                     B.p_on = pa * op[base];
+                    B.cidx = base + B.T;   // (depth-3 stats) the chain's guess of B's bonus: a third window's row 0
                     B.row = cal_row(B.p_on, false);
                     B.go = gate_pass(B.p_on, false);
                     if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
@@ -23095,6 +23109,10 @@ int main(int argc, char** argv) {
                         if (mtp.chain_poll(err) < 0) return die(err);
                     if (chain_kind != 0 && !B.launched && !B.made) B = PW{};
                     chain_kind = 0;
+                    if (pl_d3 && B.made && !B.lk && !B.sfx && B.cidx >= 0 && !B.c_ok) {
+                        if (B.cidx < chain_n) { B.c_tok0 = mtp.chain_tok()[B.cidx]; B.c_ok = true; }
+                        else ++d3_short;
+                    }
                     int a = 0;
                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
                     if (stop_bound || hold_on)   // (a hold always bounds the commit: the server's next pass continues from it)
@@ -23148,6 +23166,19 @@ int main(int argc, char** argv) {
                     else if (stop_req.load()) finish = "cancel";
                     const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
                     const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
+                    if (pl_d3 && d3_pending) {   // the window a third one in flight would have started early
+                        d3_pending = false;
+                        ++d3_next_n;
+                        d3_tok += a + 1;
+                        d3_ms_on += ms_now() - last_verdict;
+                    }
+                    if (pl_d3 && A.spec && A.c_ok && !nf) {   // A was a B on the path: would its successor's guess be too
+                        ++d3_scored;
+                        if (a == A.T - 1 && A.c_tok0 == outp[(size_t) A.T - 1]) {
+                            ++d3_on;
+                            d3_pending = true;
+                        }
+                    }
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
                         const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
                         const int bin = std::min(9, std::max(0, (int) (B.p_on * 10.0f)));
@@ -23221,6 +23252,7 @@ int main(int argc, char** argv) {
                             mtp.set_source_R(V1(A).final_R(0));
                             // (lazy: the forced steps and B's row 0; the steps for its drafts follow if the gate would launch it)
                             chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
+                            if (pl_d3 && !lazy) chain_n = strata::kernels::kVerifyNarrowT - 1;   // (stats: the third window's guess)
                             ++pl_chains;
                             pl_steps += chain_n;
                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
@@ -23312,6 +23344,14 @@ int main(int argc, char** argv) {
                                  (long long) dec_windows, pl_ms, avg(pl_ms, (double) dec_windows), (long long) pl_spec,
                                  (long long) pl_on, (long long) pl_undo, (long long) pl_gate, gate_s, (long long) pl_chains,
                                  avg((double) pl_steps, (double) pl_chains), lazy ? " (lazy)" : "", (long long) pl_runs);
+                    if (pl_d3)
+                        std::fprintf(stderr, "strata pipeline depth3: %lld on-path windows scored (%lld unscored: chain too short); a third "
+                                             "window would have been on the path behind %lld (%.1f%% of them, %.1f%% of all %lld windows); "
+                                             "the windows after those: %.2f ms from the verdict before, %.2f tok\n",
+                                     (long long) d3_scored, (long long) d3_short, (long long) d3_on,
+                                     d3_scored ? 100.0 * (double) d3_on / (double) d3_scored : 0.0,
+                                     dec_windows ? 100.0 * (double) d3_on / (double) dec_windows : 0.0, (long long) dec_windows,
+                                     d3_next_n ? d3_ms_on / (double) d3_next_n : 0.0, d3_next_n ? (double) d3_tok / (double) d3_next_n : 0.0);
                     std::fprintf(stderr, "strata pipeline classes: fresh %.0f windows %.2f ms %.2f tok | speculative %.0f "
                                          "windows %.2f ms %.2f tok | forced-chain disagreements %lld, chain late %lld\n",
                                  cls_n[0], avg(cls_ms[0], cls_n[0]), avg(cls_tok[0], cls_n[0]), cls_n[1],
