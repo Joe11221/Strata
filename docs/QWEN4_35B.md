@@ -329,3 +329,62 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. Decode on a mixed four-card split (2080 Ti, 3060, 3060, V100)
+
+Four different cards, PCIe Gen3 x8 each: RTX 2080 Ti (layers 0-9), RTX 3060 (10-19), RTX 3060 (20-29), Tesla V100
+(30-39, the head and the MTP drafter).  UD-Q6_K_XL, `--layer-split 10,20,30`, `--spec 3 --spec-min-p 0.5`,
+`--parallel 4` at 327,680 tokens each, int8 KV with `--kv-resident 20480`, every expert resident.  The engine is
+0.2.27's GGUF engine at the q4_lite shape.
+
+**Where the time went.**  `STRATA_DECODE_TIMING=1`: 20.9 ms a window (verify 18.4, draft 2.2) for 2.16 tokens.  nsys:
+the four stages run one after another, so each card is busy 19-25% of the time; on every card about 45% of a stage is
+the routed experts and 25% the dense Q8_0 projections.  The expert down projection (Q6_K, 512 wide) took as long as
+gate/up while reading half the bytes.
+
+**Two reasons, both settings.**
+
+- The per-card speed switches (`nv_defaults`) are applied only when every visible card has one compute capability.
+  On a mixed split none are, so the experts ran the CUDA layout even on the 3060s, whose own table turns on expert
+  mode 8.  `STRATA_EXP_MODE=8` (now the q4_lite default on sm_70, sm_75 and sm_86) brings the down projection on a
+  3060 from 112 to 39 us and gate/up from 117 to 73 us per layer-window.  The greedy text is the same bit for bit.
+- `--pipeline-windows 2` starts the next window on the first cards while the last card still checks this one.  It is
+  opt-in on NVIDIA.  With `--parallel` it needs `STRATA_PW_WITH_BATCH=1` (batch windows run without it).  The default
+  gate (`theta 0.2`) held back windows that would have paid: `STRATA_PIPELINE_HIT_MIN=0` launches every guess.  A
+  wrong guess costs almost nothing here (a fresh window took 20.2 ms against 20.9 serial).  The draft head subset
+  (`draft_vocab.bin` in the drafter folder; Qwen4 has the Flash-Next vocabulary, ids 0-248,076 are the same) made the
+  drafter's chain shorter.
+
+Six 400-token answers, thinking off, temperature 0, median (mean):
+
+| Configuration | Decode tok/s | 16K prefill tok/s |
+| --- | ---: | ---: |
+| as above, serial windows | 99.7-101.2 (101.8-102.9) | 3,011-3,046 |
+| + `STRATA_EXP_MODE=8` | 115.0 (116.8) | 3,031 |
+| + `--pipeline-windows 2`, draft head subset, `HIT_MIN=0` (mode 0) | 116.4-117.0 (116.8-118.2) | 3,050 |
+| all of it | 133.1-137.2 (137.0-139.2) | 3,050-3,071 |
+
+The same configuration, measured once with the suite tools:
+
+| Test | Before | After |
+| --- | ---: | ---: |
+| `benchmark-slots`: one request, 600 tokens | 95.4 tok/s | 135.8 tok/s |
+| four requests at once, total | 246.5 tok/s | 262.7 tok/s |
+| four 16K prompts at once, total prefill | 2,919 tok/s | 2,942 tok/s |
+| `strata_bench --long`: chat / agent decode | not run | 123.5 / 128.8 tok/s |
+| 16K / 32K prompt | not run | 3,389 / 4,229 tok/s |
+| 60K prompt, then about 8K tokens | not run | 4,706 tok/s, then 140 tok/s |
+
+**Same text?**  Ten fixed prompts, greedy: mode 8 gives the serial loop's text exactly (10 of 10), and the pipelined
+loop gives the same text on every start (10 of 10 across four starts, mode 0 or 8).  The pipelined text differs from
+the serial loop's in 8 of 10 answers, at a near-tie word.  Any change of window sizes does that: `--spec 4` alone
+differed in 7 of 10, the draft head subset alone in 6 of 10, another layer split in 10 of 10.
+
+**Tried and not kept:** the drafter on the first card (`STRATA_MTP_STAGE0=1`, needs the subset): 100-106 tok/s, it
+takes expert room from the 2080 Ti.  `--spec 4`: 130 against 137.  `STRATA_PIPELINE_LAZY_CHAIN=1`: no gain.  Splits
+one layer either way of 10,20,30: within noise.  `STRATA_SPLIT_OVERLAP=1` alone: 105 against 102.  The sm_86 or
+sm_70 table on top: no gain.  `STRATA_QFUSE=1`: changes the text.  `STRATA_GU_NT512=1` (0.2.28): 132.7 against 135.4.
+
+**What is left:** with mode 8 the V100 is the busiest card (46%): it runs the last stage and the drafter's chain,
+which sits on the critical path at every verdict.  The greedy argmax there takes 55 us four times a window.  Two
+windows in flight is the pipeline's limit; on four stages a third would need a ring of verifiers and snapshots.
