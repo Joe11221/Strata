@@ -386,5 +386,11 @@ one layer either way of 10,20,30: within noise.  `STRATA_SPLIT_OVERLAP=1` alone:
 sm_70 table on top: no gain.  `STRATA_QFUSE=1`: changes the text.  `STRATA_GU_NT512=1` (0.2.28): 132.7 against 135.4.
 
 **What is left:** with mode 8 the V100 is the busiest card (46%): it runs the last stage and the drafter's chain,
-which sits on the critical path at every verdict.  The greedy argmax there takes 55 us four times a window.  Two
-windows in flight is the pipeline's limit; on four stages a third would need a ring of verifiers and snapshots.
+which sits on the critical path at every verdict.  The greedy argmax there takes 55 us four times a window.
+
+**A third window in flight does not pay here.**  Two windows in flight is the pipeline's limit; a third would need a
+ring of verifiers and snapshots.  `STRATA_PIPELINE_DEPTH3_STATS=1` scores it without building it: the chain's guess
+for the window after the speculative one is kept and checked at that window's verdict (the tokens do not change).
+Two starts, 4,765 windows: the speculative window was on the path in 1,482, a third would have been behind 214 of
+those (14.4%), 4.5% of all windows.  Those next windows took 9.7-10.2 ms; even cut to one stage (about 4 ms) that is
+about 2% of decode, before the cost of the deeper chains.
