@@ -394,3 +394,32 @@ for the window after the speculative one is kept and checked at that window's ve
 Two starts, 4,765 windows: the speculative window was on the path in 1,482, a third would have been behind 214 of
 those (14.4%), 4.5% of all windows.  Those next windows took 9.7-10.2 ms; even cut to one stage (about 4 ms) that is
 about 2% of decode, before the cost of the deeper chains.
+Built and measured anyway (branch `qwen4-pw3-experiment`, `--pipeline-windows 3`): at `--spec 3` 130.9 against 130.9
+tok/s median, at `--spec 2` 133.9-138.3 against 138.9-141.8.  The wrong third windows hold the front cards; not kept.
+
+**Prompt reading on the same four cards.**  `STRATA_PREFILL_TIMING=1`: a 4,096-token chunk took about 650 ms on each
+of the first three cards and about 390 ms on the V100, so a 16K prompt (four chunks over four stages) spent most of
+its time filling and draining the pipeline, and a 4K prompt (one chunk) ran the cards one after another.  Smaller
+chunks and fewer layers on the first card (which also reads the embeddings and the per-layer table) fix most of it:
+
+| `--prefill`, split | 16K prompt | 4K prompt |
+| --- | ---: | ---: |
+| 4096, 10,20,30 | 3,044 | 1,433 |
+| 2048, 10,20,30 | 3,548-3,594 | 1,935-1,985 |
+| 2048, 10,19,28 | 3,576 | 2,007 |
+| 2048, 9,19,28 | 4,099-4,127 | 2,367-2,379 |
+| 2048, 8,18,28 | 3,989 | 2,345 |
+| **1536, 9,19,28** | **4,268-4,334** | **2,530-2,545** |
+
+The greedy text is the same for every chunk size (10 of 10); a different split changes near-tie words, as any split.
+
+**The drafter.**  A smaller draft head is the one drafter change that pays: `draft_vocab_en.bin` (40,525 rows,
+84 MiB instead of 106,299 rows, 221 MiB) 137.5 against 130.8-133.4 tok/s with the same text on the English probes
+(Chinese, Japanese and Korean get almost no drafts with it).  Under the pipeline, shorter windows are accepted whole
+more often, so `--spec 2` beats 3 (144.1 against 137.5).  `--mtp-q4` head or all, `--spec-min-p` 0.3-0.7 and the
+drafter on the first card did not help.  `STRATA_ARGMAX_ROWS_SM70=1` is exact and neutral.
+
+**The resulting configuration** (`--prefill 1536`, split 9,19,28, `--spec 2`, the English head, the argmax rows), the
+suite tools once: one request 138.6 tok/s for 600 tokens (v2 above: 135.8), `strata_bench --long` 4K / 16K / 32K
+2,936 / 4,755 / 5,130 tok/s, chat and agent decode 129.9 / 137.2, a 60K prompt at 4,977 tok/s and then 142.9 tok/s.
+Four requests at once decode 239.9 tok/s in all against 262.7: the one cost.
