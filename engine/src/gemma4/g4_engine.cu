@@ -1013,6 +1013,7 @@ struct Engine {
     int ctx = 32768, tmax = 512, W = 0;
     bool use_graph = true;
     int kvq = 0;              // --kv int8: the K / V caches as int8 codes with a scale per row (opt-in; fp16 default)
+    bool slice_keys = !(std::getenv("STRATA_G4_SLICE_KEYS") && std::getenv("STRATA_G4_SLICE_KEYS")[0] == '0');
     int att_f32 = 0;          // STRATA_G4_ATT_F32 (tests), bits: 1 the prompt attention's P V in FP32, 2 its Q K^T in FP32
     uint64_t buf_bytes = 0;   // the engine's own buffers (the plan's "buffers" line)
 
@@ -1279,7 +1280,11 @@ struct Engine {
             kstride = (size_t) stage_rows * HD;
         }
         const int ldp = (R + 7) / 8 * 8;
-        const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (att_floats / ((size_t) G * ldp))));
+        // query slices: within the score budget, and on a sliding layer at most kSlideQ queries, so a slice scores only
+        // the keys its queries can see (its window: 1023 + kSlideQ cells, not 1023 + the chunk)
+        static const int slide_q = std::getenv("STRATA_G4_SLIDE_Q") ? std::max(16, std::atoi(std::getenv("STRATA_G4_SLIDE_Q"))) : 256;
+        int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (att_floats / ((size_t) G * ldp))));
+        if (!L.global && slice_keys) tq = std::min(tq, slide_q);
         if (!(att_f32 & 2)) to16(q, (int64_t) T * H * HD, q16);
         const float one = 1.0f, zero = 0.0f;
         for (int kvh = 0; kvh < HKV; ++kvh) {
@@ -1295,25 +1300,30 @@ struct Engine {
             for (int t0 = 0; t0 < T; t0 += tq) {
                 const int nt = std::min(tq, T - t0);
                 float* Oh = att + ((size_t) t0 * H + (size_t) kvh * G) * HD;
+                // this slice's keys: [ks, its last query's position]; (STRATA_G4_SLICE_KEYS=0: every chunk key, as before)
+                const int qlo = (int) p0 + t0, qhi = qlo + nt - 1;
+                const int ks = slice_keys ? (win > 0 ? std::max(kpos0, qlo - win + 1) : kpos0) : kpos0;
+                const int Rs = slice_keys ? qhi + 1 - ks : R;
+                const size_t ro = (size_t) (ks - kpos0) * HD;   // the slice's first key row
+                const int lds = (Rs + 7) / 8 * 8;
                 if (att_f32 & 2) {
                     const float* Qf = q + ((size_t) t0 * H + (size_t) kvh * G) * HD;
-                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_T, CUBLAS_OP_N, R, nt, HD, &one, gkf, HD, 0, Qf, H * HD, HD,
-                                                 &zero, att_s, ldp, (long long) nt * ldp, G));
+                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_T, CUBLAS_OP_N, Rs, nt, HD, &one, gkf + ro, HD, 0, Qf, H * HD,
+                                                 HD, &zero, att_s, lds, (long long) nt * lds, G));
                 } else {
                     const __half* Qh = q16 + ((size_t) t0 * H + (size_t) kvh * G) * HD;
-                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, R, nt, HD, &one, Kh, CUDA_R_16F, HD, 0, Qh,
-                                                  CUDA_R_16F, H * HD, HD, &zero, att_s, CUDA_R_32F, ldp, (long long) nt * ldp, G,
-                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, Rs, nt, HD, &one, Kh + ro, CUDA_R_16F, HD, 0,
+                                                  Qh, CUDA_R_16F, H * HD, HD, &zero, att_s, CUDA_R_32F, lds, (long long) nt * lds,
+                                                  G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
                 }
-                k_softmax_mask<<<dim3(nt, G), 256, 0, st>>>(att_s, (att_f32 & 1) ? nullptr : p16, ldp, nt, R, (int) p0 + t0,
-                                                            kpos0, win);
+                k_softmax_mask<<<dim3(nt, G), 256, 0, st>>>(att_s, (att_f32 & 1) ? nullptr : p16, lds, nt, Rs, qlo, ks, win);
                 if (att_f32 & 1) {
-                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, R, &one, gvf, HD, 0, att_s, ldp,
-                                                 (long long) nt * ldp, &zero, Oh, H * HD, HD, G));
+                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, Rs, &one, gvf + ro, HD, 0, att_s, lds,
+                                                 (long long) nt * lds, &zero, Oh, H * HD, HD, G));
                 } else {
-                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, R, &one, Vh, CUDA_R_16F, HD, 0, p16,
-                                                  CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F, H * HD, HD, G,
-                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, Rs, &one, Vh + ro, CUDA_R_16F, HD, 0,
+                                                  p16, CUDA_R_16F, lds, (long long) nt * lds, &zero, Oh, CUDA_R_32F, H * HD, HD,
+                                                  G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
                 }
             }
         }
