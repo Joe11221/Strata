@@ -2229,9 +2229,10 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             const std::string v = a == "--kv" ? next() : a.substr(5);
             if (v == "fp16" || v == "f16" || v == "half") kvq = 0;
-            else if (v == "int8" || v == "q8" || v == "fp8") kvq = 1;   // opt-in: int8 codes, one scale per (KV head, cell)
-            else {
-                std::fprintf(stderr, "strata-gemma4: --kv takes fp16 (the default) or int8, not %s\n", v.c_str());
+            else if (v == "int8" || v == "fp8" || v == "q8" || v == "q8_0") kvq = 1;   // opt-in: int8 codes, a scale per 32 values
+            else {   // (fp32 and fp4, which strata-q36 also takes, are refused rather than mapped to another width)
+                std::fprintf(stderr, "strata-gemma4: --kv %s is not a K / V width of this engine: it takes fp16 (also f16, half; "
+                             "the default) or int8 (also fp8, q8, q8_0)\n", v.c_str());
                 return 2;
             }
         } else if (serve_mode && a.rfind("--", 0) == 0) {
