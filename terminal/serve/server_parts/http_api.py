@@ -648,7 +648,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b",
+                      "gemma4": "gemma-4-26b-a4b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -667,6 +668,9 @@ MODEL_CARD_SAMPLING = {
     # Ling-3.2-Air: the sampling of the engine's run mode (tools/ling32_tokenizer.py SAMPLING_DEFAULTS, P1-RESULTS.md): temperature 0.6, top_p 0.95, top_k 20, both thinking states
     "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
+    # Gemma 4 26B-A4B: the GGUF's own general.sampling.* (temp 1.0, top_p 0.95, top_k 64; the google/gemma-4-26B-A4B-it card's values), both thinking states
+    "gemma4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+               "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}},
 }
 # Qwen4-35B-A3B (arch qwen4exp_q4_lite; serve/qwen4_dialect.py SAMPLING_THINKING / SAMPLING_NON_THINKING): thinking 1.0 / 0.95 / 20, non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5
 MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},

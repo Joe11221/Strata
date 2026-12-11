@@ -377,6 +377,12 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                 put("--draft", "off")
         cfg["args"] = args
         return cfg
+    if str(cfg.get("arch") or "").lower() == "gemma4":        # Gemma 4: strata-q36's --kv words (fp16 default), text only
+        if s.kv in S.GEMMA4_KV:
+            put("--kv", S.GEMMA4_KV[s.kv])
+        args = [a for a in args if a != "--vision"]
+        cfg["args"] = args
+        return cfg
     q36 = str(cfg.get("arch") or "").lower() == "qwen35moe"     # its own --kv widths (fp32 default, fp16/fp8/fp4), not Flash-Next's int8/q4_0/k8v4
     if q36:
         if s.kv in ("fp32", "fp16", "fp8", "fp4"):
@@ -861,7 +867,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
     is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
-    is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4
+    is_gemma4 = cfg.get("arch") == "gemma4" or S.is_gemma4(s)          # Gemma 4 (strata_control/gemma4_family.py): no drafter, --thinking is serve's
+    is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4 or is_gemma4
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
         if drafting_off:
@@ -889,7 +896,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 else:
                     raw_args += ["--kv", eff_kv]
                 cfg["args"] = raw_args
-    elif is_ling32 or is_qwen4:
+    elif is_ling32 or is_qwen4 or is_gemma4:
         pass                                                 # no Flash-Next draft layer, no Qwen drafter: Ling-3.2-Air's and Qwen4-35B-A3B's own MTP sidecar is the config key ling32_mtp / qwen4_mtp (set below), not --mtp
     elif s.mtp == "off" or drafting_off:                     # no draft layer for this launch (serve/server.py applies "mtp": false at every start)
         from strata_control import draft_layer              # --drafting off: the written file carries no --mtp either (it was left in before)
@@ -908,6 +915,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["args"] = [*cfg["args"], "--prompt-cache-spread"]
     word_flags = S.WORD_VALUE_FLAGS
     extra = s.extra
+    if is_gemma4 and s.thinking:                             # --thinking is serve's (the chat template's enable_thinking): the default of requests that name none
+        cfg["thinking"] = s.thinking
     if is_ling32:                                            # --thinking is serve's (the chat template's switch), the rest are the engine's flags (strata_control/ling32_fit.py tier_args)
         from strata_control import ling32_fit
         if s.thinking:
@@ -1307,6 +1316,14 @@ class Runner:
 
     # ---- 1. the engine
     def ensure_engine(self) -> None:
+        if S.is_gemma4(self.s):                              # Gemma 4: the engine strata-gemma4 (no download source yet); a missing one is said, the run config is still written
+            from strata_control import gemma4_family
+            exe = gemma4_family.find_engine(self.s.engine_path)
+            if exe is None:
+                self.no_engine(f"the {gemma4_family.TITLE} engine (strata-gemma4) is not on this computer; set STRATA_GEMMA4_ENGINE or --engine-path to it")
+            else:
+                self.emit("engine", f"Using the {gemma4_family.TITLE} engine: {exe}", 100)
+            return
         if S.is_hy4_gguf(self.s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(self.s, self.catalog.src)
@@ -1429,7 +1446,7 @@ class Runner:
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
         from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
-        if S.is_hy4_gguf(self.s):
+        if S.is_hy4_gguf(self.s) or S.is_gemma4(self.s):
             return None
         if getattr(self.s, "family", None) == qwen4_family.FAMILY:   # Qwen Qwen4-35B-A3B: the shape engine strata-q4-lite (shape "q4_lite", a compile of the Strata engine)
             return qwen4_family.SHAPE
@@ -1468,7 +1485,7 @@ class Runner:
 
     def is_native_strata_family(self) -> bool:
         """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air or Qwen4-35B-A3B): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4()
+        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4() or S.is_gemma4(self.s)
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -1589,7 +1606,7 @@ class Runner:
     def resolved_vision(self) -> str:
         """The picture setting of this launch: the chosen one, or (nothing chosen) the default for this model and engine (catalog.picture_default)."""
         s = self.s
-        if s.vision is None and S.is_hy4_gguf(s):
+        if (s.vision is None and S.is_hy4_gguf(s)) or S.is_gemma4(s):
             s.vision = "off"
         if s.vision is None:
             row = pick_row(self.catalog.rows(), s)
@@ -2001,6 +2018,17 @@ class Runner:
     def ensure_model(self) -> Path:
         s, cat = self.s, self.catalog
         self.check_own_files()
+        if S.is_gemma4(s):                                   # Gemma 4: the tokenizer from the GGUF's header and the base run config; nothing is downloaded
+            from strata_control import gemma4_family, paths
+            exe = gemma4_family.find_engine(s.engine_path)
+            data = Path(s.data_dir) if s.data_dir else paths.state_base()
+            self.emit("model", f"Reading the tokenizer and the chat template from {Path(str(s.model_path)).name}…", 0)
+            base = gemma4_family.prepare(s.model_path, data, context=int(s.context or gemma4_family.DEFAULT_CONTEXT),
+                                         kv=S.GEMMA4_KV.get(s.kv or "", gemma4_family.DEFAULT_KV),
+                                         parallel=int(s.parallel) if isinstance(s.parallel, int) and s.parallel > 0 else 1,
+                                         exe=str(exe) if exe else None, thinking=s.thinking)
+            self.emit("model", "Your model file is used where it is.", 100)
+            return base
         if S.is_hy4_gguf(s):
             from strata_control import hy4_flash
             hy4_flash.defaults(s, cat.computer(), cat.src)
@@ -2464,6 +2492,10 @@ class Runner:
             raise LaunchError(f"These files cannot be used as they are ({issues}).{more.rstrip()}",
                               "Choose the matching model in the list, or check that every shard is in the folder.", 5)
         s.family, s.model = fam, model
+        if S.is_gemma4(s):                                   # Gemma 4: the one .gguf file the engine loads (strata_control/gemma4_family.py)
+            s.model_path = str(models.absolute(s.model_path))
+            self.emit("model", f"These files are {sel.get('title') or fam} ({model}).", None)
+            return
         if S.is_hy4_gguf(s):
             from strata_control import hy4_flash
             s.model_path = str(hy4_flash.model_file(s.model_path))
@@ -2903,7 +2935,7 @@ class Runner:
     def tuning_applies(self) -> bool:
         """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
         Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
-        if S.is_hy4_gguf(self.s):
+        if S.is_hy4_gguf(self.s) or S.is_gemma4(self.s):
             return False
         if self.is_qwen4():
             from strata_control import qwen4_family
@@ -3520,6 +3552,12 @@ class Runner:
         from strata_control import discovery
         from strata_control.discovery import MTP_FETCH_GB
         s = self.s
+        if S.is_gemma4(s):
+            from strata_control import gemma4_family
+            exe = gemma4_family.find_engine(s.engine_path)
+            return {"gb": 0, "parts": [], "engine_missing": exe is None, "engine_usable": exe is not None, "own_files": True,
+                    "engine": str(exe) if exe else None,
+                    "text": "Nothing to download: your model file is used where it is." + ("" if exe else " The engine (strata-gemma4) is not on this computer yet.")}
         if S.is_hy4_gguf(s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(s, self.catalog.src)
@@ -3735,6 +3773,9 @@ class Runner:
             download = {"gb": None, "parts": [], "engine_missing": None, "own_files": bool(s.model_path),
                         "text": "How much would be downloaded could not be worked out here."}
         title = row.title if row is not None else (f"{s.family} {s.model}" if s.model else None)
+        if S.is_gemma4(s):
+            from strata_control import gemma4_family
+            title = f"{gemma4_family.TITLE} ({s.model})"
         model = {"title": title, "family": s.family, "model": s.model, "model_gb": row.download_gb if row is not None else None,
                  "own_files": bool(s.model_path), "folder": s.model_path}
         out = {"profile": self.profile, "settings": s.to_dict(with_key=False), "warnings": warns,
@@ -3750,6 +3791,16 @@ class Runner:
             out["hy4_flash_prefill"] = {"chunk": preview["env"].get("STRATA_HY4_FLASH_PREFILL_CHUNK", "512"),
                                   "borrow": preview["env"].get("STRATA_HY4_FLASH_PREFILL_BORROW") == "1",
                                   "residual": preview["env"].get("STRATA_HY4_FLASH_PREFILL_LM_R", "host")}
+        if S.is_gemma4(s):
+            from strata_control import gemma4_family
+            kv = S.GEMMA4_KV.get(s.kv or "", gemma4_family.DEFAULT_KV)
+            parallel = int(s.parallel) if isinstance(s.parallel, int) and s.parallel > 0 else 1
+            exe = gemma4_family.find_engine(s.engine_path)
+            out["gemma4"] = {"fit": gemma4_family.fit(self.catalog.computer().main_vram_gb or None, int(s.context or gemma4_family.DEFAULT_CONTEXT), parallel, kv),
+                             "engine": str(exe) if exe else None, "thinking": s.thinking or gemma4_family.DEFAULT_THINKING,
+                             "run_config": gemma4_family.run_config(s.model_path, Path(s.data_dir) if s.data_dir else Path("<data>"),
+                                                                    context=int(s.context or gemma4_family.DEFAULT_CONTEXT), kv=kv, parallel=parallel,
+                                                                    exe=str(exe) if exe else None, thinking=s.thinking)}
         return out
 
     def feed_without_draft_layer(self, family: str | None = None) -> bool:
@@ -3927,6 +3978,8 @@ class Runner:
             return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
+        if S.is_gemma4(self.s):
+            return "Drafting: off (the Gemma 4 engine has no drafter)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:
                 return f"Drafting: DFly ({self.s.draft_tokens} tokens per window)"

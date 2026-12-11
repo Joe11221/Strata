@@ -292,9 +292,14 @@ def read_metadata(path) -> dict:
 
 def extract(gguf_path, out_dir) -> dict:
     """Write `<out_dir>/tokenizer/` from the GGUF (vocab.json, merges.json, token_type.json, tokenizer.json, chat_template.jinja)."""
+    return export_dir(gguf_path, pathlib.Path(out_dir) / "tokenizer")
+
+
+def export_dir(gguf_path, tok_dir) -> dict:
+    """extract() into `tok_dir` itself.  vocab.json is written last: the server takes a folder with vocab.json as complete."""
     md = read_metadata(gguf_path)
     tk = Gemma4Tokenizer.from_metadata(md)
-    out = pathlib.Path(out_dir) / "tokenizer"
+    out = pathlib.Path(tok_dir)
     out.mkdir(parents=True, exist_ok=True)
     cfg = {
         "model": MODEL,
@@ -306,13 +311,13 @@ def extract(gguf_path, out_dir) -> dict:
         "merges_file": "merges.json",
         "source": "GGUF tokenizer.ggml.* (llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4)",
     }
-    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.json").write_text(json.dumps(list(md["tokenizer.ggml.merges"]), ensure_ascii=False), encoding="utf-8")
     (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
     tpl = md.get("tokenizer.chat_template")
     if tpl:
         (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
+    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     return cfg
 
 

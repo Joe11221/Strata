@@ -143,6 +143,16 @@ def unnamed_hy4_gguf_name(s) -> str | None:
     return HY4_GGUF_LAUNCH_NAME if is_hy4_gguf(s) and not getattr(s, "custom_id", None) else None
 
 
+GEMMA4_FAMILY = "gemma4"
+#: the memory formats `strata launch --kv` names, in the Gemma 4 engine's words (strata-q36's --kv: fp32, fp16, fp8, fp4); k8v4 / k8v8 have no counterpart
+GEMMA4_KV = {"fp16": "fp16", "fp8": "fp8", "int8": "fp8", "q4_0": "fp4"}
+
+
+def is_gemma4(s) -> bool:
+    """Gemma 4 26B-A4B from the person's own GGUF (strata_control/gemma4_family.py): a local-file family, its own engine strata-gemma4."""
+    return getattr(s, "family", None) == GEMMA4_FAMILY
+
+
 def is_hy4_gguf(s) -> bool:
     if s.family != "hy4-flash":
         return False
@@ -478,7 +488,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     is_ling = s.family == "ling-3.2-air"
-    chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
+    chose = [n for n, v in (("--thinking", s.thinking if s.family not in (QWEN4_FAMILY, GEMMA4_FAMILY) else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
                             ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
     if not is_ling:
         if chose and s.family:

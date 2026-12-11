@@ -37,6 +37,7 @@ MAX_CONFIGS = 128
 MAX_IMPORT_SHARDS = 128
 SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf\Z", re.I)
 INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
+GEMMA4_ARCH = "gemma4"                    # Gemma 4 26B-A4B (strata_control/gemma4_family.py): a local GGUF, its own engine strata-gemma4
 STRATA_MAGIC = b"STRATA\x00\x01"
 SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "qwen/IQ3_S",
                                    "swift/IQ2_XS", "swift/IQ3_XXS", "swift/IQ3_S", "coder/IQ1_M",
@@ -945,6 +946,26 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
     return None
 
 
+def _gemma4_candidate(shards: list[Path], observed_experts: set[str], messages: list[str]) -> dict | None:
+    """Gemma 4 26B-A4B from one GGUF file whose header has the 26B-A4B shape (strata_control/gemma4_family.check_header).  Runs from the Terminal
+    (`strata launch --model-path`); the app has no install path for it yet.  None (with the reason in `messages`) for another Gemma 4 size or a
+    split set."""
+    from strata_control import gemma4_family
+    if len(shards) != 1:
+        messages.append(f"{gemma4_family.TITLE} runs from one .gguf file; this is a set of {len(shards)} shards.")
+        return None
+    try:
+        problems = gemma4_family.check_header(gemma4_family.read_metadata(shards[0]))
+    except Exception as e:                               # noqa: BLE001
+        problems = [f"the header could not be read ({type(e).__name__})"]
+    if problems:
+        messages.append(f"This Gemma 4 file is not the {gemma4_family.TITLE} Strata runs: " + "; ".join(problems) + ".")
+        return None
+    messages.append(f'{gemma4_family.TITLE} runs from the terminal in this release (text only): strata launch --model-path "{shards[0]}"')
+    return {"family": gemma4_family.FAMILY, "model": gemma4_family.MODEL, "basis": "gemma4_gguf", "launch_only": True,
+            "expected_expert_types": sorted(observed_experts or {"Q4_0"}), "title": gemma4_family.TITLE}
+
+
 def plan_import(raw_path: str) -> dict:
     """Inspect a local candidate without copying, parsing tensors or adopting it.
 
@@ -1073,7 +1094,7 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", GEMMA4_ARCH, *INKLING_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
@@ -1085,9 +1106,12 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
-        elif arch not in ("qwen4exp", "hy_v4_flash"):
+        elif arch not in ("qwen4exp", "hy_v4_flash", GEMMA4_ARCH):
             issues.append("unsupported_or_missing_architecture")
-        if arch in INKLING_ARCHS:
+        if arch == GEMMA4_ARCH:                          # Gemma 4: its own SentencePiece-style BPE (tools/gemma4_tokenizer.py), merges in the file
+            if metadata["tokenizer_model"] != "gemma4" or not metadata["tokenizer_tokens_present"] or not metadata["tokenizer_merges_present"]:
+                issues.append("unsupported_or_incomplete_tokenizer_metadata")
+        elif arch in INKLING_ARCHS:
             if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
                     metadata["tokenizer_model"] in ("gpt2", "bpe", "tiktoken") and not metadata["tokenizer_tokens_present"]):
                 issues.append("unsupported_or_incomplete_tokenizer_metadata")
@@ -1118,7 +1142,9 @@ def plan_import(raw_path: str) -> dict:
         messages.append(UNSUPPORTED_MODEL_TYPE)
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
-    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", GEMMA4_ARCH, *INKLING_ARCHS)) else None)
+    if metadata is not None and metadata["architecture"] == GEMMA4_ARCH and not issues:
+        candidate = _gemma4_candidate(shards, observed_experts, messages)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1154,13 +1180,13 @@ def plan_import(raw_path: str) -> dict:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
+    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "gemma4_gguf"):
         expected = set(candidate["expected_expert_types"])
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:
         basis = candidate.get("basis")
-        official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
+        official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name", "gemma4_gguf") or \
             (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes))
         stem = SHARD.sub(lambda m: m.group(1) + ".gguf", shards[0].name)
         _custom_candidate_info(candidate, official=official, kind="gguf",
