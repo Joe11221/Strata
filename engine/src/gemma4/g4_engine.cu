@@ -686,12 +686,25 @@ __global__ void k_count(const int32_t* ids, int n, int32_t* cnt) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e < n) atomicAdd(&cnt[ids[e]], 1);
 }
-__global__ void k_scatter(const int32_t* ids, int n, int K_, int32_t* cur, int32_t* src_tok, int32_t* row_of) {
+__global__ void k_scatter(const int32_t* ids, int n, int K_, int32_t* cur, int32_t* src_tok, int32_t* ent_of) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
     const int r = atomicAdd(&cur[ids[e]], 1);
     src_tok[r] = e / K_;
-    row_of[e] = r;
+    ent_of[r] = e;
+}
+/// One expert's down rows into the MoE sum: moe[tok[r]] += w[ent[r]] * rows[r] (an expert holds a token once, and the
+/// experts run one after another: no two writers of a row at a time).  grid (n rows), block 256.
+__global__ void k_acc_rows(float* moe, const float* rows, const int32_t* tok, const int32_t* ent, const float* w, int n) {
+    const int r = blockIdx.x;
+    const float wr = w[ent[r]];
+    float* dst = moe + (size_t) tok[r] * n;
+    const float* src = rows + (size_t) r * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = fmaf(wr, src[i], dst[i]);
+}
+__global__ void k_fill(float* x, float v, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = v;
 }
 /// logits = cap tanh(logits / cap), rows of n (ggml: scale 1/cap, tanh, scale cap).
 __global__ void k_softcap(float* l, int64_t n, float cap) {
@@ -1030,7 +1043,10 @@ struct Engine {
     float *x = nullptr, *h = nullptr, *o = nullptr, *h1 = nullptr, *h2 = nullptr, *rin = nullptr, *mlp = nullptr;
     float *qr = nullptr, *kr = nullptr, *vr = nullptr, *q = nullptr, *att = nullptr, *gb = nullptr, *ub = nullptr;
     float *lr = nullptr, *wts = nullptr, *gu = nullptr, *parts = nullptr, *hfin = nullptr, *logits = nullptr;
-    int32_t *ids = nullptr, *pick = nullptr, *cnt = nullptr, *cur_d = nullptr, *src_tok = nullptr, *row_of = nullptr;
+    // the prompt's experts, one at a time: its rows' inputs (FP16), gate/up, GELU product (FP16) and down rows, and the sum
+    __half *ex16 = nullptr, *ea16 = nullptr;
+    float *egu = nullptr, *edn = nullptr, *moe = nullptr, *ones = nullptr;
+    int32_t *ids = nullptr, *pick = nullptr, *cnt = nullptr, *cur_d = nullptr, *src_tok = nullptr, *ent_of = nullptr;
     int32_t* h_cnt = nullptr;   // pinned
     uint8_t *xq = nullptr, *aq = nullptr;
     __half *x16 = nullptr, *xs16 = nullptr, *a16 = nullptr, *q16 = nullptr, *k16 = nullptr, *v16 = nullptr, *p16 = nullptr;
@@ -1067,7 +1083,12 @@ struct Engine {
         CK(cudaMallocHost(&hpin, 1024 * 4));   // [0, 64): small values (process, greedy, step_rows); [512, 768): expert offsets
         CK(cudaMallocHost(&h_cnt, 256 * 4));
         x = dalloc<float>(T * N); h = dalloc<float>(T * N); o = dalloc<float>(T * N); h1 = dalloc<float>(T * N);
-        h2 = dalloc<float>(T * N); rin = dalloc<float>(T * N); mlp = dalloc<float>(T * N); hfin = dalloc<float>(T * N);
+        h2 = dalloc<float>(T * N);
+        // one buffer for the attention output's projection, the router's input and the dense FFN's output (each dead
+        // before the next is written: the router runs before the dense FFN), and the final norm writes where h is
+        rin = o;
+        mlp = o;
+        hfin = h;
         qr = dalloc<float>(T * NQ); kr = dalloc<float>(T * NK); vr = dalloc<float>(T * NK);
         q = qr;   // k_attn_prep writes each q head where it read it
         att = dalloc<float>(T * NQ);
@@ -1075,7 +1096,7 @@ struct Engine {
         lr = dalloc<float>(T * m->E); wts = dalloc<float>(T * Kx); ids = dalloc<int32_t>(T * Kx);
 
         cnt = dalloc<int32_t>(256); cur_d = dalloc<int32_t>(256);
-        src_tok = dalloc<int32_t>(T * Kx); row_of = dalloc<int32_t>(T * Kx);
+        src_tok = dalloc<int32_t>(T * Kx); ent_of = dalloc<int32_t>(T * Kx);
         logits = dalloc<float>((size_t) kGemmT * m->vocab); pick = dalloc<int32_t>(kGemmT);
         amv = dalloc<float>((size_t) kGemmT * kArgBlocks); ami = dalloc<int32_t>((size_t) kGemmT * kArgBlocks);
         const int max_in = (int) std::max<size_t>({NQ, (size_t) m->FF, N});
@@ -1094,24 +1115,33 @@ struct Engine {
             // probabilities, or a decode batch's split-K partials) and then the experts (a prompt chunk's gate/up and
             // down rows and their FP16 inputs, or a decode batch's)
             auto al = [](size_t b) { return (b + 255) / 256 * 256; };
-            const size_t FFE = (size_t) m->FFE, ne = T * Kx;
-            const size_t b_gu = al(ne * 2 * FFE * 4), b_parts = al(ne * N * 4), b_xs = al(ne * N * 2), b_a = al(ne * FFE * 2);
-            const size_t exp_b = b_gu + b_parts + b_xs + b_a;
+            const size_t FFE = (size_t) m->FFE;
             const size_t prow = (size_t) kGemmT * m->H * std::max(nchunk_g, nchunk_s);
             const size_t dec_b = al(prow * m->hd_g * 4) + 2 * al(prow * 4);
             const int G = m->H / m->hkv_g;
-            att_floats = std::max<size_t>((size_t) G * ((ctx + 7) / 8 * 8), std::min<size_t>(exp_b / 6, (size_t) 24 << 20));
+            // the prompt attention's scores (fp32) and probabilities (fp16) for one KV head's query heads at a time:
+            // 16 M values (96 MB), at least one query row of the whole context
+            att_floats = std::max<size_t>((size_t) G * ((ctx + 7) / 8 * 8), (size_t) 16 << 20);
+            if (const char* v = std::getenv("STRATA_G4_ATT_MB")) att_floats = std::max<size_t>((size_t) G * ((ctx + 7) / 8 * 8), (size_t) std::atoi(v) * 1048576 / 6);
             const size_t att_b = al(att_floats * 4) + al(att_floats * 2);
-            uint8_t* arena = dalloc<uint8_t>(std::max({exp_b, dec_b, att_b}));
+            uint8_t* arena = dalloc<uint8_t>(std::max(dec_b, att_b));
             att_s = reinterpret_cast<float*>(arena);
             p16 = reinterpret_cast<__half*>(arena + al(att_floats * 4));
             pacc = reinterpret_cast<float*>(arena);
             pm = reinterpret_cast<float*>(arena + al(prow * m->hd_g * 4));
             pl = reinterpret_cast<float*>(arena + al(prow * m->hd_g * 4) + al(prow * 4));
-            gu = reinterpret_cast<float*>(arena);
-            parts = reinterpret_cast<float*>(arena + b_gu);
-            xs16 = reinterpret_cast<__half*>(arena + b_gu + b_parts);
-            a16 = reinterpret_cast<__half*>(arena + b_gu + b_parts + b_xs);
+            // a decode batch's experts (kGemmT tokens x top-k entries)
+            gu = dalloc<float>((size_t) kGemmT * Kx * 2 * FFE);
+            parts = dalloc<float>((size_t) kGemmT * Kx * N);
+            // a prompt chunk's experts, one at a time (an expert takes at most one row per token)
+            ex16 = dalloc<__half>(T * N);
+            egu = dalloc<float>(T * 2 * FFE);
+            ea16 = dalloc<__half>(T * FFE);
+            edn = dalloc<float>(T * N);
+            moe = dalloc<float>(T * N);
+            ones = dalloc<float>(T);
+            k_fill<<<grid1((int64_t) T), 256>>>(ones, 1.0f, (int) T);
+            CK(cudaDeviceSynchronize());
         }
         if (kvq) {
             gk16 = dalloc<__half>((size_t) ctx * m->hd_g);
@@ -1393,6 +1423,15 @@ struct Engine {
         tmark(kStOut);
         k_post_attn<<<T, 256, 0, st>>>(x, o, L.post_attn, L.ffn_norm, L.pre2, L.rscale, 1.0f / sqrtf((float) N), h1, h2,
                                        rin, N, m->eps);
+        // the router
+        if (T <= kGemmT) {
+            k_gemv_f32<<<dim3((E + 7) / 8, T), 256, 0, st>>>(L.router, rin, lr, N, E);
+        } else {
+            const float one = 1.0f, zero = 0.0f;
+            CB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, E, T, N, &one, L.router, N, rin, N, &zero, lr, E));
+        }
+        k_topk<<<(T + 7) / 8, 256, 0, st>>>(lr, E, Kx, L.dscale, ids, wts, T);
+        tmark(kStRouter);
         // the dense FFN
         if (big) {
             to16(h1, (int64_t) T * N, x16);
@@ -1409,15 +1448,6 @@ struct Engine {
             mmv(dn, xq, mlp, T);
         }
         tmark(kStDense);
-        // the router
-        if (T <= kGemmT) {
-            k_gemv_f32<<<dim3((E + 7) / 8, T), 256, 0, st>>>(L.router, rin, lr, N, E);
-        } else {
-            const float one = 1.0f, zero = 0.0f;
-            CB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, E, T, N, &one, L.router, N, rin, N, &zero, lr, E));
-        }
-        k_topk<<<(T + 7) / 8, 256, 0, st>>>(lr, E, Kx, L.dscale, ids, wts, T);
-        tmark(kStRouter);
         // the experts
         const int n_ent = T * Kx;
         const int32_t* prow = nullptr;
@@ -1431,23 +1461,21 @@ struct Engine {
             for (int e = 0; e < E; ++e) { off[e] = acc; acc += h_cnt[e]; }
             std::memcpy(hpin + 512, off, (size_t) E * 4);
             CK(cudaMemcpyAsync(cur_d, hpin + 512, (size_t) E * 4, cudaMemcpyHostToDevice, st));
-            k_scatter<<<grid1(n_ent), 256, 0, st>>>(ids, n_ent, Kx, cur_d, src_tok, row_of);
-            k_gather_f16<<<n_ent, 256, 0, st>>>(h2, src_tok, N, xs16);
+            k_scatter<<<grid1(n_ent), 256, 0, st>>>(ids, n_ent, Kx, cur_d, src_tok, ent_of);
+            CK(cudaMemsetAsync(moe, 0, (size_t) T * N * 4, st));
             tmark(kStSort);
+            // one expert at a time: its rows gathered (FP16), gate/up, GELU x up (FP16), down, the weighted rows summed
             for (int e = 0; e < E; ++e) {
-                if (h_cnt[e] == 0) continue;
-                gemm.native(reinterpret_cast<const uint16_t*>(xs16 + (size_t) off[e] * N), 2, L.gu + (size_t) e * L.gu_bytes,
-                            gu + (size_t) off[e] * 2 * FFE, h_cnt[e], 2 * FFE, N);
+                const int c = h_cnt[e];
+                if (c == 0) continue;
+                k_gather_f16<<<c, 256, 0, st>>>(h2, src_tok + off[e], N, ex16);
+                gemm.native(reinterpret_cast<const uint16_t*>(ex16), 2, L.gu + (size_t) e * L.gu_bytes, egu, c, 2 * FFE, N);
+                k_geglu_f16<<<grid1((int64_t) c * FFE), 256, 0, st>>>(egu, egu + FFE, 2 * FFE, FFE, c, ea16);
+                tmark(kStGU);
+                gemm.native(reinterpret_cast<const uint16_t*>(ea16), 2, L.dn + (size_t) e * L.dn_bytes, edn, c, N, FFE);
+                k_acc_rows<<<c, 256, 0, st>>>(moe, edn, src_tok + off[e], ent_of + off[e], wts, N);
+                tmark(kStDown);
             }
-            k_geglu_f16<<<grid1((int64_t) n_ent * FFE), 256, 0, st>>>(gu, gu + FFE, 2 * FFE, FFE, n_ent, a16);
-            tmark(kStGU);
-            for (int e = 0; e < E; ++e) {
-                if (h_cnt[e] == 0) continue;
-                gemm.native(reinterpret_cast<const uint16_t*>(a16 + (size_t) off[e] * FFE), 2, L.dn + (size_t) e * L.dn_bytes,
-                            parts + (size_t) off[e] * N, h_cnt[e], N, FFE);
-            }
-            prow = row_of;
-            tmark(kStDown);
         } else {
             quant(h2, N, T, xq);
             k_q4_ids<32><<<dim3((2 * FFE + 7) / 8, n_ent), 256, 0, st>>>(L.gu, L.gu_bytes, N, 2 * FFE, ids, Kx, xq, gu);
@@ -1455,8 +1483,10 @@ struct Engine {
             k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, st>>>(L.dn, L.dn_bytes, FFE, N, ids, 1, aq, parts);
         }
         if (!big) tmark(kStDown);
-        k_layer_end<<<T, 256, (size_t) 2 * N * sizeof(float), st>>>(x, mlp, parts, prow, wts, Kx, L.post1, L.post2, L.postf,
-                                                                   L.out_scale, wn, hout, N, m->eps);
+        // (a prompt chunk: the experts' weighted sum is already in `moe`; the layer end takes it as one part of weight 1)
+        k_layer_end<<<T, 256, (size_t) 2 * N * sizeof(float), st>>>(x, mlp, big ? moe : parts, prow, big ? ones : wts,
+                                                                   big ? 1 : Kx, L.post1, L.post2, L.postf, L.out_scale, wn,
+                                                                   hout, N, m->eps);
         tmark(kStEnd);
     }
 
