@@ -40,3 +40,12 @@ def long_prompts() -> list[str]:
 
 def chat(user: str) -> str:
     return "<bos><|turn>user\n" + user.strip() + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+
+
+def m3_prompts() -> list[str]:
+    """M3: prompts of about 4K, 16K and 31K tokens (the last fits a 32,768-cell context with its answer)."""
+    out = []
+    for n, early, mid in ((220, 9, 150), (880, 12, 600), (1690, 15, 1200)):
+        w = lambda k: WORDS[(k * 7) % len(WORDS)] + "-" + WORDS[(k * 11 + 3) % len(WORDS)]  # noqa: E731
+        out.append(long_text(n) + f"\n\nWhat are the code words of box {early} and box {mid}? Then name the colour of box 2.")
+    return out

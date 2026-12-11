@@ -31,8 +31,11 @@ EOG = {1, 106, 50}
 def tokenize(a) -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    texts = [] if a.long_only else [g4_prompts.chat(p) for p in g4_prompts.SHORT]
-    texts += [g4_prompts.chat(p) for p in g4_prompts.long_prompts()]
+    if a.set == "m3":
+        texts = [g4_prompts.chat(p) for p in g4_prompts.m3_prompts()]
+    else:
+        texts = [] if a.long_only else [g4_prompts.chat(p) for p in g4_prompts.SHORT]
+        texts += [g4_prompts.chat(p) for p in g4_prompts.long_prompts()]
     if a.extra:
         texts += [g4_prompts.chat(Path(a.extra).read_text(encoding="utf-8"))]
     rows = []
@@ -84,7 +87,7 @@ def ref(a) -> int:
     res = []
     for i, r in enumerate(rows):
         idle(a.url, a.quiet)
-        body = {"prompt": r["ids"], "n_predict": a.n, "temperature": 0.0, "top_k": 1, "n_probs": 3, "cache_prompt": False,
+        body = {"prompt": r["ids"], "n_predict": a.n, "timings_per_token": False, "temperature": 0.0, "top_k": 1, "n_probs": 3, "cache_prompt": False,
                 "return_tokens": True, "post_sampling_probs": False}
         t0 = time.time()
         j = post(a.url + "/completion", body)
@@ -186,6 +189,7 @@ def main() -> int:
     t.add_argument("--model", required=True)
     t.add_argument("--out", required=True)
     t.add_argument("--long-only", action="store_true")
+    t.add_argument("--set", default="m2", choices=["m2", "m3"])
     t.add_argument("--extra", default="")
     r = sp.add_parser("ref")
     r.add_argument("--url", required=True)
