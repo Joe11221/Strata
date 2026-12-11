@@ -6,6 +6,7 @@ and replays --script FILE: a JSON list of token-id lists, one per request in tur
 tools/gemma4_capture.py ({"cases": [{"tokens": [...]}, ...]}, with --case NAME choosing cases by name, comma-separated, in turn).
 
     gemma4_mock_engine.py --serve --model F.gguf --max-context 32768 --kv fp16 --script ids.json --record gens.txt [--delay 0.01]
+    (GEMMA4_MOCK_SCRIPT, GEMMA4_MOCK_CASE and GEMMA4_MOCK_RECORD stand in for --script, --case and --record)
 
 stdout is the engine's: [INFO batch_slots=N slot_cache=1] READY <ctx> stop; per request PP <done> <total> <ms> <tok/s>, T <id> ..., and
 DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> 0 0 <reused> 0 0 0 0 0.0 <fresh> 0 (strata-q36's 15 fields).  A token
@@ -82,8 +83,10 @@ def main(argv=None) -> int:
         sys.stderr.write(f"strata-gemma4 (mock): --kv takes fp32, fp16, fp8 or fp4 (not {kv})\n")
         return 2
     batch = int(opts.get("--batch", opts.get("--slots", 0)) or 0)
-    scripts = load_scripts(opts["--script"], opts.get("--case")) if "--script" in opts else []
-    record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
+    script_file = opts.get("--script") or os.environ.get("GEMMA4_MOCK_SCRIPT")      # (the environment: a start whose arguments a launcher wrote)
+    scripts = load_scripts(script_file, opts.get("--case") or os.environ.get("GEMMA4_MOCK_CASE")) if script_file else []
+    record_file = opts.get("--record") or os.environ.get("GEMMA4_MOCK_RECORD")
+    record = open(record_file, "a", encoding="utf-8") if record_file else None
     if record:
         record.write("ARGS " + json.dumps({"opts": {k: v for k, v in opts.items() if k not in ("--script", "--record", "--case", "--delay")},
                                            "ignored": ignored}) + "\n")
