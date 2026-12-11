@@ -2227,7 +2227,8 @@ int strata::gemma4::run(int argc, char** argv) {
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
         std::mt19937 rng(1234);
         for (auto& t : toks) t = (int32_t) (rng() % 200000u);
-        for (int rep = 0; rep < 3; ++rep) {
+        const int reps = std::getenv("STRATA_G4_BENCH_REPS") ? std::max(1, std::atoi(std::getenv("STRATA_G4_BENCH_REPS"))) : 3;
+        for (int rep = 0; rep < reps; ++rep) {
             E.reset();
             const auto a0 = Clock::now();
             E.process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
