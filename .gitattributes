@@ -37,3 +37,8 @@ engine/third_party/strata-gguf-py/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (terminal/tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 terminal/tools/image/gate/data/** -text
+
+# Gemma 4 test data: the GGUF's own chat template and captured token streams, rendered and compared byte for byte
+terminal/tests/data/gemma4/** -text
+terminal/serve/fixtures/gemma4_streams.json -text
+terminal/tools/gemma4_fixtures/** -text
