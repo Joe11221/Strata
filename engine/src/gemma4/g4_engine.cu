@@ -1282,6 +1282,42 @@ struct Engine {
     }
 
     /// One layer for T rows: x (the residual) -> the next layer's input; `hout` = rms(x) * wn (the next norm).
+    // ---- STRATA_G4_PREFILL_TIMING=1: a prompt chunk's time per stage of every layer (CUDA events; a chunk is eager)
+    enum { kStQkv, kStPrep, kStAttn, kStOut, kStDense, kStRouter, kStSort, kStGU, kStDown, kStEnd, kStHead, kStN };
+    bool timing = std::getenv("STRATA_G4_PREFILL_TIMING") != nullptr;
+    bool tmr_on = false;
+    std::vector<cudaEvent_t> tev;
+    std::vector<int> tid_;
+    size_t tn = 0;
+    double tsum[kStN] = {};
+    long long t_tokens = 0;
+    void tmark(int stage) {
+        if (!tmr_on) return;
+        if (tn == tev.size()) { cudaEvent_t e; CK(cudaEventCreate(&e)); tev.push_back(e); tid_.push_back(0); }
+        CK(cudaEventRecord(tev[tn], st));
+        tid_[tn++] = stage;
+    }
+    void tcollect() {   // after the chunk's sync: each mark's time since the one before goes to the mark's stage
+        for (size_t i = 1; i < tn; ++i) {
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, tev[i - 1], tev[i]));
+            tsum[tid_[i]] += ms;
+        }
+        tn = 0;
+    }
+    void treport() {
+        static const char* nm[kStN] = {"q/k/v GEMMs", "norm+rope+K/V", "attention", "out GEMM", "dense FFN", "router+top8",
+                                       "expert sort (host sync)", "expert gate/up", "expert down", "layer end", "embed/head"};
+        double tot = 0;
+        for (double v : tsum) tot += v;
+        if (tot <= 0) return;
+        std::fprintf(stderr, "strata-gemma4: prompt timing, %lld tokens, %.1f ms on the GPU stream:\n", t_tokens, tot);
+        for (int i = 0; i < kStN; ++i)
+            std::fprintf(stderr, "  %-24s %9.1f ms  %5.1f%%\n", nm[i], tsum[i], 100.0 * tsum[i] / tot);
+        for (double& v : tsum) v = 0;
+        t_tokens = 0;
+    }
+
     void layer(int li, int T, int64_t p0, bool graph_mode, const float* wn, float* hout) {
         const Layer& L = m->layers[(size_t) li];
         Sess& ss = sess[(size_t) cur];
@@ -1300,6 +1336,7 @@ struct Engine {
             mmv(L.wk, xq, kr, T);
             if (L.has_v) mmv(L.wv, xq, vr, T);
         }
+        tmark(kStQkv);
         const float* vsrc = L.has_v ? vr : kr;
         // q / k / v prepared; K / V into the cache (a sliding layer's prompt chunk: into the staging rows after the
         // window's cells, gathered from the ring first)
@@ -1328,7 +1365,9 @@ struct Engine {
                                                              L.global ? m->rope_freqs : nullptr, L.theta_scale, q, kdst, vdst,
                                                              H, HKV, HD, pos0, L.global ? ctx : W, kv_stride, stage_off,
                                                              m->eps, rs, kvq);
+        tmark(kStPrep);
         attention(li, T, p0, graph_mode, stage_lo);
+        tmark(kStAttn);
         if (big && !L.global) {   // the chunk's K / V (its last W rows) into the ring
             const int R = (int) (p0 + T - stage_lo);
             const int r0 = std::max(stage_off, R - W);
@@ -1343,6 +1382,7 @@ struct Engine {
             quant(att, NQ, T, xq);
             mmv(L.wo, xq, o, T);
         }
+        tmark(kStOut);
         k_post_attn<<<T, 256, 0, st>>>(x, o, L.post_attn, L.ffn_norm, L.pre2, L.rscale, 1.0f / sqrtf((float) N), h1, h2,
                                        rin, N, m->eps);
         // the dense FFN
@@ -1360,6 +1400,7 @@ struct Engine {
             Mat dn = L.down;
             mmv(dn, xq, mlp, T);
         }
+        tmark(kStDense);
         // the router
         if (T <= kGemmT) {
             k_gemv_f32<<<dim3((E + 7) / 8, T), 256, 0, st>>>(L.router, rin, lr, N, E);
@@ -1368,6 +1409,7 @@ struct Engine {
             CB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, E, T, N, &one, L.router, N, rin, N, &zero, lr, E));
         }
         k_topk<<<(T + 7) / 8, 256, 0, st>>>(lr, E, Kx, L.dscale, ids, wts, T);
+        tmark(kStRouter);
         // the experts
         const int n_ent = T * Kx;
         const int32_t* prow = nullptr;
@@ -1383,33 +1425,41 @@ struct Engine {
             CK(cudaMemcpyAsync(cur_d, hpin + 512, (size_t) E * 4, cudaMemcpyHostToDevice, st));
             k_scatter<<<grid1(n_ent), 256, 0, st>>>(ids, n_ent, Kx, cur_d, src_tok, row_of);
             k_gather_f16<<<n_ent, 256, 0, st>>>(h2, src_tok, N, xs16);
+            tmark(kStSort);
             for (int e = 0; e < E; ++e) {
                 if (h_cnt[e] == 0) continue;
                 gemm.native(reinterpret_cast<const uint16_t*>(xs16 + (size_t) off[e] * N), 2, L.gu + (size_t) e * L.gu_bytes,
                             gu + (size_t) off[e] * 2 * FFE, h_cnt[e], 2 * FFE, N);
             }
             k_geglu_f16<<<grid1((int64_t) n_ent * FFE), 256, 0, st>>>(gu, gu + FFE, 2 * FFE, FFE, n_ent, a16);
+            tmark(kStGU);
             for (int e = 0; e < E; ++e) {
                 if (h_cnt[e] == 0) continue;
                 gemm.native(reinterpret_cast<const uint16_t*>(a16 + (size_t) off[e] * FFE), 2, L.dn + (size_t) e * L.dn_bytes,
                             parts + (size_t) off[e] * N, h_cnt[e], N, FFE);
             }
             prow = row_of;
+            tmark(kStDown);
         } else {
             quant(h2, N, T, xq);
             k_q4_ids<32><<<dim3((2 * FFE + 7) / 8, n_ent), 256, 0, st>>>(L.gu, L.gu_bytes, N, 2 * FFE, ids, Kx, xq, gu);
             k_geglu_q8<<<grid1((int64_t) n_ent * (FFE / 32), 8), 256, 0, st>>>(gu, gu + FFE, 2 * FFE, FFE, n_ent, aq);
             k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, st>>>(L.dn, L.dn_bytes, FFE, N, ids, 1, aq, parts);
         }
+        if (!big) tmark(kStDown);
         k_layer_end<<<T, 256, (size_t) 2 * N * sizeof(float), st>>>(x, mlp, parts, prow, wts, Kx, L.post1, L.post2, L.postf,
                                                                    L.out_scale, wn, hout, N, m->eps);
+        tmark(kStEnd);
     }
 
     /// The model over T rows (device `tok`, positions at *pos0 = p0): `heads` rows from the end get logits and picks.
     void forward(int T, int64_t p0, int heads, bool graph_mode) {
         const int N = m->N;
+        tmr_on = timing && T > kGemmT;
+        tmark(kStHead);
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
         k_embed_post<<<T, 256, 0, st>>>(x, sqrtf((float) N), m->layers[0].attn_norm, h, N, m->eps);
+        tmark(kStHead);
         for (int l = 0; l < m->n_layer; ++l) {
             const bool last = l + 1 == m->n_layer;
             layer(l, T, p0, graph_mode, last ? m->out_norm : m->layers[(size_t) l + 1].attn_norm, last ? hfin : h);
@@ -1424,6 +1474,13 @@ struct Engine {
         }
         if (dump_layers) std::fwrite(dump_rows.data(), 4, (size_t) T * m->n_layer * N, dump_layers);
         if (heads > 0) head_rows(hfin + (size_t) (T - heads) * N, heads);
+        tmark(kStHead);
+        if (tmr_on) {
+            CK(cudaStreamSynchronize(st));
+            tcollect();
+            t_tokens += T;
+        }
+        tmr_on = false;
     }
     FILE* dump_layers = nullptr;
     std::vector<int64_t> split_at;   // STRATA_G4_SPLIT_AT=a,b,..: chunk boundaries at these positions (tests: a fresh read
@@ -2138,6 +2195,7 @@ int strata::gemma4::run(int argc, char** argv) {
             E.process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
             CK(cudaStreamSynchronize(E.st));
             const double pp_ms = ms_since(a0);
+            E.treport();
             const auto a1 = Clock::now();
             int nx = E.greedy();
             for (int i = 0; i < bench_tg; ++i) {
@@ -2167,6 +2225,7 @@ int strata::gemma4::run(int argc, char** argv) {
                 const auto b0 = Clock::now();
                 E.process(pr.data(), (int64_t) pr.size(), [](int64_t) {});
                 const double pms = ms_since(b0);
+                E.treport();
                 std::vector<int32_t> g;
                 const auto b1 = Clock::now();
                 for (int i = 0; i < n_gen; ++i) {
