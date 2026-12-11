@@ -2218,6 +2218,22 @@ const MmqPlan& mmq_plan() {
     }();
     return plan;
 }
+// Does the fused path take layer l (no MMQ tile, the native fused kernels cover its formats) on the CURRENT device?  The plan above is
+// made once, on whichever card is current at its first call, so its `fo` is that card's answer; native_supported() differs by card
+// (compute capability, SM count, the kernels each card set up), as fused_ring() already allows for.  On a layer split over unlike cards
+// the walk read the first card's `fo` while fused_ring() shrank the MoE buffers by the stage's own card: 2080 Ti + 2x 3060 + V100,
+// --layer-split 12,25,34, Unsloth UD-IQ4_XS (Q5_0 down in 33 of 48 layers, fused on sm_80+ only) - the plan, made on the 2080 Ti,
+// left layer 12 off the fused path, the 3060's buffers were shrunk for all 48, and every chunk of 1,024 tokens or more failed with
+// "the fused layout's MoE buffers are too small for layer 12's expert path".  The stage's walk asks this instead: the plan's own
+// rule (layer[] and the build's `on` are the same on every card) with native_supported() asked on the stage's card.  Where the plan's
+// card is the stage's card (one GPU, or alike cards) the answer is the plan's `fo`, unchanged.
+bool plan_fused_here(size_t l) {
+    const MmqPlan& mp = mmq_plan();
+    if (!mp.any || l >= mp.fo.size()) return false;   // (`any` false: the build or switches keep every layer off it, on every card)
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || l >= lay.fmt.size()) return mp.fo[l] != 0;   // the Strata Q2_0 pack's rule (fused::enabled()) is the same on every card
+    return !mp.layer[l] && fused::native_supported(lay.fmt[l].gu_type, lay.fmt[l].d_type);
+}
 // the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
 bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
 // OWN-I8: does a layer of this layout take the int8 expert groups on this device (the class rule or STRATA_EXPERT_I8=1, and the formats)?  A build without MMQ
@@ -5961,7 +5977,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // fused_ring() sized the ring and the buffers for it.  Without MMQ the share is always declined: the
                     // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
                     const bool no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
-                    const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
+                    const bool fused_only = plan_fused_here((size_t) l);   // this stage's card, as fused_ring() (the plan's `fo` is its first card's)
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
                     // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
                     // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
@@ -8528,7 +8544,7 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     // (a build without MMQ has no layer on MMQ: the layers the fused kernels cover are the plan's `fo` ones, which this walk takes the same way; a build with MMQ keeps
     // its `fo` layers on the FP16 path in the walk as before)
     if (group_scratch || !lay.native || l < 0 || l >= (int64_t) mp.layer.size() || l >= (int64_t) lay.fmt.size()) return false;
-    if (!mp.layer[(size_t) l] && !(!mmq::built() && mp.any && mp.fo[(size_t) l])) return false;
+    if (!mp.layer[(size_t) l] && !(!mmq::built() && plan_fused_here((size_t) l))) return false;   // (this card's answer, as the walk's)
     const auto& f = lay.fmt[(size_t) l];
     if (f.had_gu || f.had_d || f.tail_off) return false;
     return fused::native_supported(f.gu_type, f.d_type);
