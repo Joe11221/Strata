@@ -49,3 +49,21 @@ def m3_prompts() -> list[str]:
         w = lambda k: WORDS[(k * 7) % len(WORDS)] + "-" + WORDS[(k * 11 + 3) % len(WORDS)]  # noqa: E731
         out.append(long_text(n) + f"\n\nWhat are the code words of box {early} and box {mid}? Then name the colour of box 2.")
     return out
+
+
+def code_prompt(blocks: int) -> str:
+    """The code listing of /srv/ai/llama-eval-gemma/benchmark-slots-gemma.py (its prefill test), as it writes it."""
+    return "\n".join(f'def metric_{i}(values, scale={i % 7 + 1}):\n    """Scaled mean for bucket {i}."""\n'
+                     f'    return sum(v * scale for v in values if v is not None) / max(1, len(values)) + {i % 13}\n'
+                     for i in range(blocks))
+
+
+def m5_prompts() -> list[str]:
+    """M5: [0] about 8K tokens of code with a question, [1] about 24K tokens of the box list, [2] the benchmark's ~16K
+    prefill prompt (its 258 code blocks, a fixed case id instead of its time stamp), [3] the benchmark's decode prompt."""
+    return [
+        code_prompt(130) + "\n\nWhich of these functions add 5 at the end, and what scale does metric_17 use? Answer briefly.",
+        long_text(1260) + "\n\nWhat are the code words of box 21 and box 1000? Then name the colour of box 4.",
+        "Case 1765400000000000000. In one sentence, what do these functions compute?\n\n" + code_prompt(16000 // 62),
+        "[1765400000000000000] Explain how a B-tree insertion works, step by step, in about 500 words.",
+    ]

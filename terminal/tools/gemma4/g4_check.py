@@ -33,6 +33,8 @@ def tokenize(a) -> int:
     out.mkdir(parents=True, exist_ok=True)
     if a.set == "m3":
         texts = [g4_prompts.chat(p) for p in g4_prompts.m3_prompts()]
+    elif a.set == "m5":
+        texts = [g4_prompts.chat(p) for p in g4_prompts.m5_prompts()]
     else:
         texts = [] if a.long_only else [g4_prompts.chat(p) for p in g4_prompts.SHORT]
         texts += [g4_prompts.chat(p) for p in g4_prompts.long_prompts()]
@@ -189,7 +191,7 @@ def main() -> int:
     t.add_argument("--model", required=True)
     t.add_argument("--out", required=True)
     t.add_argument("--long-only", action="store_true")
-    t.add_argument("--set", default="m2", choices=["m2", "m3"])
+    t.add_argument("--set", default="m2", choices=["m2", "m3", "m5"])
     t.add_argument("--extra", default="")
     r = sp.add_parser("ref")
     r.add_argument("--url", required=True)
