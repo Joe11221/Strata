@@ -192,7 +192,7 @@ def ids_end_in_thought(tok, ids) -> bool:
     if not ids:
         return False
     try:
-        return ends_in_thought(tok.decode(list(ids[-6:])))
+        return ends_in_thought(tok.decode(list(ids[-16:])))     # (16 ids: a tokenizer without merges spells "thought\\n" letter by letter)
     except Exception:                                  # noqa: BLE001 - a tokenizer without decode: the reply starts outside
         return False
 
