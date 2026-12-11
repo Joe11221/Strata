@@ -81,7 +81,6 @@ constexpr int kGemmT = 8;          // a batch above this many rows runs its proj
 constexpr int kRingExtra = kGemmT;  // ring cells beyond the window: one decode batch of one session writes ahead
 constexpr int kChunkG = 256;       // decode attention: cells per split-K chunk on the global layers
 constexpr int kChunkS = 64;        // ... on the sliding layers (the window is 1024 cells: 16 chunks)
-constexpr size_t kAttScoreFloats = (size_t) 24 << 20;   // the prompt attention's score buffer (fp32, and fp16 twin)
 constexpr int kArgBlocks = 128;
 
 // ------------------------------------------------------------------------------------------------ device helpers
@@ -114,6 +113,23 @@ __device__ float block_sum(float v) {
     __syncthreads();
     float r = l < (int) ((blockDim.x + 31) >> 5) ? sh[l] : 0.f;
     return warp_sum(r);
+}
+__device__ float block_max(float v) {
+    __shared__ float sh[32];
+    v = warp_max(v);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) sh[w] = v;
+    __syncthreads();
+    float r = l < (int) ((blockDim.x + 31) >> 5) ? sh[l] : -INFINITY;
+    return warp_max(r);
+}
+/// --kv int8: a cache block of `rows` rows (KV heads x cells) of HD int8 codes, then one float scale per row (amax / 127).
+__device__ __forceinline__ float* q8_scale(void* base, size_t rows, int HD) {
+    return reinterpret_cast<float*>(reinterpret_cast<int8_t*>(base) + rows * (size_t) HD);
+}
+__device__ __forceinline__ const float* q8_scale(const void* base, size_t rows, int HD) {
+    return reinterpret_cast<const float*>(reinterpret_cast<const int8_t*>(base) + rows * (size_t) HD);
 }
 /// ggml's GELU (the tanh form, ggml-cuda unary.cu).
 __device__ __forceinline__ float gelu_t(float x) {
@@ -171,7 +187,7 @@ struct RowSel {
 __global__ void k_attn_prep(const float* qr, const float* kr, const float* vr, int ldq, int ldk, int ldv, const float* qw,
                             const float* kw, const float* ff, float theta_scale, float* q, __half* kc, __half* vc,
                             int H, int HKV, int HD, const int32_t* pos0, int ncell, int kv_stride, int stage_off,
-                            float eps, RowSel rs) {
+                            float eps, RowSel rs, int q8) {
     const int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x, half = HD / 2;
     const int pos = rs.pos ? rs.pos[t] : *pos0 + t;
     int kind, hh;
@@ -204,6 +220,21 @@ __global__ void k_attn_prep(const float* qr, const float* kr, const float* vr, i
     __half* base = kind == 1 ? kc : vc;
     if (rs.pos && stage_off < 0) base = kind == 1 ? rs.kc[rs.slot[t]] : rs.vc[rs.slot[t]];
     const size_t row = stage_off >= 0 ? (size_t) (stage_off + t) : (size_t) (pos % ncell);
+    if (q8) {   // --kv int8: the row's codes and its scale (staging rows: the same values, dequantized, as FP16)
+        const float amax = block_max(fmaxf(fabsf(a), fabsf(c)));
+        const float d = amax / 127.0f, id = amax > 0.f ? 127.0f / amax : 0.f;
+        if (stage_off >= 0) {
+            __half* o = base + ((size_t) hh * kv_stride + row) * HD;
+            o[i] = __float2half((float) __float2int_rn(a * id) * d);
+            o[i + half] = __float2half((float) __float2int_rn(c * id) * d);
+            return;
+        }
+        int8_t* o8 = reinterpret_cast<int8_t*>(base) + ((size_t) hh * kv_stride + row) * HD;
+        o8[i] = (int8_t) __float2int_rn(a * id);
+        o8[i + half] = (int8_t) __float2int_rn(c * id);
+        if (i == 0) q8_scale(base, (size_t) HKV * kv_stride, HD)[(size_t) hh * kv_stride + row] = d;
+        return;
+    }
     __half* o = base + ((size_t) hh * kv_stride + row) * HD;
     o[i] = __float2half(a);
     o[i + half] = __float2half(c);
@@ -213,10 +244,10 @@ __global__ void k_attn_prep(const float* qr, const float* kr, const float* vr, i
 /// head, softmaxes them within the chunk and writes the partial accumulators (merged by k_attn_merge).  The cells a row
 /// sees: [lo, pos] with lo = pos - win + 1 (win > 0, the sliding layers) or 0; chunk c covers lo + c C .. lo + (c+1) C.
 /// Chunks past the row's cells return at once (graph mode launches the whole grid).  block 256.
-template <int HD, int G, int C>
+template <int HD, int G, int C, bool Q8>
 __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* kc, const __half* vc, int ncell, int H,
-                                                  const int32_t* pos0, int win, int nchunk, float* pacc, float* pm,
-                                                  float* pl, RowSel rs) {
+                                                  int HKV, const int32_t* pos0, int win, int nchunk, float* pacc,
+                                                  float* pm, float* pl, RowSel rs) {
     constexpr int DPT = HD / 256;
     __shared__ float qs[G][HD];
     __shared__ float sc[G][C];
@@ -234,22 +265,35 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     for (int k = tid; k < G * HD; k += 256) qs[k / HD][k % HD] = q[((size_t) t * H + (size_t) kvh * G + k / HD) * HD + k % HD];
     __syncthreads();
+    const size_t rows = (size_t) HKV * ncell;
     for (int j = warp; j < nc; j += 8) {
         const int cell = (c0 + j) % ncell;
-        const __half2* kr = reinterpret_cast<const __half2*>(kc + ((size_t) kvh * ncell + cell) * HD);
+        const size_t kri = (size_t) kvh * ncell + cell;
         float a[G];
 #pragma unroll
         for (int g = 0; g < G; ++g) a[g] = 0.f;
+        if constexpr (Q8) {
+            const char2* kr = reinterpret_cast<const char2*>(reinterpret_cast<const int8_t*>(kc) + kri * HD);
 #pragma unroll
-        for (int i = lane; i < HD / 2; i += 32) {
-            const float2 kv = __half22float2(kr[i]);
+            for (int i = lane; i < HD / 2; i += 32) {
+                const char2 kv = kr[i];
 #pragma unroll
-            for (int g = 0; g < G; ++g) a[g] += qs[g][2 * i] * kv.x + qs[g][2 * i + 1] * kv.y;
+                for (int g = 0; g < G; ++g) a[g] += qs[g][2 * i] * (float) kv.x + qs[g][2 * i + 1] * (float) kv.y;
+            }
+        } else {
+            const __half2* kr = reinterpret_cast<const __half2*>(kc + kri * HD);
+#pragma unroll
+            for (int i = lane; i < HD / 2; i += 32) {
+                const float2 kv = __half22float2(kr[i]);
+#pragma unroll
+                for (int g = 0; g < G; ++g) a[g] += qs[g][2 * i] * kv.x + qs[g][2 * i + 1] * kv.y;
+            }
         }
+        const float ks = Q8 ? q8_scale(kc, rows, HD)[kri] : 1.0f;
 #pragma unroll
         for (int g = 0; g < G; ++g) {
             const float s = warp_sum(a[g]);
-            if (lane == 0) sc[g][j] = s;
+            if (lane == 0) sc[g][j] = Q8 ? s * ks : s;
         }
     }
     __syncthreads();
@@ -275,14 +319,20 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
     const int d0 = tid * DPT;
     for (int j = 0; j < nc; ++j) {
         const int cell = (c0 + j) % ncell;
-        const __half* vr = vc + ((size_t) kvh * ncell + cell) * HD + d0;
         float v[DPT];
-        if constexpr (DPT == 2) {
+        if constexpr (Q8) {
+            const size_t vri = (size_t) kvh * ncell + cell;
+            const int8_t* vr8 = reinterpret_cast<const int8_t*>(vc) + vri * HD + d0;
+            const float vs = q8_scale(vc, rows, HD)[vri];
+#pragma unroll
+            for (int k = 0; k < DPT; ++k) v[k] = (float) vr8[k] * vs;
+        } else if constexpr (DPT == 2) {
+            const __half* vr = vc + ((size_t) kvh * ncell + cell) * HD + d0;
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(vr));
             v[0] = f.x;
             v[1] = f.y;
         } else {
-            v[0] = __half2float(vr[0]);
+            v[0] = __half2float(vc[((size_t) kvh * ncell + cell) * HD + d0]);
         }
 #pragma unroll
         for (int g = 0; g < G; ++g)
@@ -321,10 +371,10 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
 
 /// Prompt attention's softmax with the causal and window masks: row (h, t) of S (ld floats, R key cells from key
 /// position kpos0) -> FP16 probabilities over the valid cells, 0 elsewhere.  grid (T, H), block 256.
-__global__ void k_softmax_mask(const float* S, __half* S16, int ld, int T, int R, int qpos0, int kpos0, int win) {
+__global__ void k_softmax_mask(float* S, __half* S16, int ld, int T, int R, int qpos0, int kpos0, int win) {
     const int t = blockIdx.x, h = blockIdx.y;
-    const float* row = S + ((size_t) h * T + t) * ld;
-    __half* out = S16 + ((size_t) h * T + t) * ld;
+    float* row = S + ((size_t) h * T + t) * ld;
+    __half* out = S16 ? S16 + ((size_t) h * T + t) * ld : nullptr;   // null: the FP32 probabilities in place
     const int qpos = qpos0 + t;
     const int jhi = min(R, qpos - kpos0 + 1);
     const int jlo = win > 0 ? max(0, qpos - win + 1 - kpos0) : 0;
@@ -343,14 +393,50 @@ __global__ void k_softmax_mask(const float* S, __half* S16, int ld, int T, int R
     for (int j = jlo + (int) threadIdx.x; j < jhi; j += blockDim.x) sum += expf(row[j] - mx);
     sum = block_sum(sum);
     const float inv = 1.0f / sum;
-    for (int j = threadIdx.x; j < R; j += blockDim.x)
-        out[j] = __float2half(j >= jlo && j < jhi ? expf(row[j] - mx) * inv : 0.f);
+    for (int j = threadIdx.x; j < R; j += blockDim.x) {
+        const float pv = j >= jlo && j < jhi ? expf(row[j] - mx) * inv : 0.f;
+        if (out) out[j] = __float2half(pv);
+        else row[j] = pv;
+    }
+}
+/// Rows of HD from a K / V cache block (fp16, or --kv int8 codes + scales) -> FP16 or FP32 (a prompt's attention operands:
+/// rows [r0, r0 + n) of KV head kvh; the cache holds `rows` rows in all).  grid n, block HD / 2.
+__global__ void k_kv_rows(const void* src, int q8, size_t rows, size_t row0, int HD, __half* o16, float* o32) {
+    const size_t r = row0 + blockIdx.x;
+    const int i = threadIdx.x * 2;
+    float a, b;
+    if (q8) {
+        const int8_t* s8 = reinterpret_cast<const int8_t*>(src) + r * HD;
+        const float d = q8_scale(src, rows, HD)[r];
+        a = (float) s8[i] * d;
+        b = (float) s8[i + 1] * d;
+    } else {
+        const float2 f = __half22float2(reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(src) + r * HD)[threadIdx.x]);
+        a = f.x;
+        b = f.y;
+    }
+    const size_t o = (size_t) blockIdx.x * HD + i;
+    if (o16) { o16[o] = __float2half(a); o16[o + 1] = __float2half(b); }
+    if (o32) { o32[o] = a; o32[o + 1] = b; }
 }
 
 /// Ring cells of positions [lo, lo + n) -> staging rows [0, n) (K and V), [kvh][R][HD] halves.  grid (n, HKV), block HD/2.
-__global__ void k_ring_gather(const __half* rk, const __half* rv, int W, int lo, __half* sk, __half* sv, int R, int HD) {
+__global__ void k_ring_gather(const __half* rk, const __half* rv, int W, int lo, __half* sk, __half* sv, int R, int HD,
+                              int q8) {
     const int j = blockIdx.x, kvh = blockIdx.y;
     const int cell = (lo + j) % W;
+    if (q8) {   // --kv int8: dequantized into the FP16 staging rows
+        const size_t rows = (size_t) gridDim.y * W, ri = (size_t) kvh * W + cell;
+        const int i = threadIdx.x * 2;
+        const int8_t* a8 = reinterpret_cast<const int8_t*>(rk) + ri * HD;
+        const int8_t* b8 = reinterpret_cast<const int8_t*>(rv) + ri * HD;
+        const float da = q8_scale(rk, rows, HD)[ri], db = q8_scale(rv, rows, HD)[ri];
+        __half* oa = sk + ((size_t) kvh * R + j) * HD;
+        __half* ob = sv + ((size_t) kvh * R + j) * HD;
+        oa[i] = __float2half((float) a8[i] * da); oa[i + 1] = __float2half((float) a8[i + 1] * da);
+        ob[i] = __float2half((float) b8[i] * db); ob[i + 1] = __float2half((float) b8[i + 1] * db);
+        return;
+    }
     const __half2* a = reinterpret_cast<const __half2*>(rk + ((size_t) kvh * W + cell) * HD);
     const __half2* b = reinterpret_cast<const __half2*>(rv + ((size_t) kvh * W + cell) * HD);
     __half2* oa = reinterpret_cast<__half2*>(sk + ((size_t) kvh * R + j) * HD);
@@ -360,9 +446,25 @@ __global__ void k_ring_gather(const __half* rk, const __half* rv, int W, int lo,
 }
 /// Staging rows [r0, r0 + n) (positions lo + row) -> their ring cells.  grid (n, HKV), block HD/2.
 __global__ void k_ring_scatter(const __half* sk, const __half* sv, int R, int r0, int lo, __half* rk, __half* rv, int W,
-                               int HD) {
+                               int HD, int q8) {
     const int j = r0 + (int) blockIdx.x, kvh = blockIdx.y;
     const int cell = (lo + j) % W;
+    if (q8) {   // --kv int8: each row quantized as k_attn_prep stores it
+        const size_t rows = (size_t) gridDim.y * W, ri = (size_t) kvh * W + cell;
+        const int i = threadIdx.x * 2;
+        for (int kv = 0; kv < 2; ++kv) {
+            const __half* src = (kv == 0 ? sk : sv) + ((size_t) kvh * R + j) * HD;
+            __half* dst = kv == 0 ? rk : rv;
+            const float a = __half2float(src[i]), c = __half2float(src[i + 1]);
+            const float amax = block_max(fmaxf(fabsf(a), fabsf(c)));
+            const float d = amax / 127.0f, id = amax > 0.f ? 127.0f / amax : 0.f;
+            int8_t* o8 = reinterpret_cast<int8_t*>(dst) + ri * HD;
+            o8[i] = (int8_t) __float2int_rn(a * id);
+            o8[i + 1] = (int8_t) __float2int_rn(c * id);
+            if (threadIdx.x == 0) q8_scale(dst, rows, HD)[ri] = d;
+        }
+        return;
+    }
     reinterpret_cast<__half2*>(rk + ((size_t) kvh * W + cell) * HD)[threadIdx.x] =
         reinterpret_cast<const __half2*>(sk + ((size_t) kvh * R + j) * HD)[threadIdx.x];
     reinterpret_cast<__half2*>(rv + ((size_t) kvh * W + cell) * HD)[threadIdx.x] =
@@ -856,10 +958,11 @@ struct Plan {
     uint64_t weights = 0, kv_global = 0, kv_ring = 0, buffers = 0;
 };
 /// Bytes of one session's K / V: the global layers for ctx cells, the sliding layers' rings.
-void kv_bytes(const Model& m, int ctx, uint64_t& g, uint64_t& r) {
+void kv_bytes(const Model& m, int ctx, uint64_t& g, uint64_t& r, bool q8 = false) {
     g = r = 0;
     for (const Layer& L : m.layers) {
-        const uint64_t per = (uint64_t) L.hkv * L.hd * 2 * 2;   // K and V, fp16
+        // K and V per cell: fp16, or --kv int8 (codes and one float scale per KV head)
+        const uint64_t per = q8 ? (uint64_t) L.hkv * (L.hd + 4) * 2 : (uint64_t) L.hkv * L.hd * 2 * 2;
         if (L.global) g += per * (uint64_t) ctx;
         else r += per * (uint64_t) (m.swa + kRingExtra);
     }
@@ -886,6 +989,8 @@ struct Engine {
     strata::prefill::Gemm gemm;
     int ctx = 32768, tmax = 512, W = 0;
     bool use_graph = true;
+    int kvq = 0;              // --kv int8: the K / V caches as int8 codes with a scale per row (opt-in; fp16 default)
+    int att_f32 = 0;          // STRATA_G4_ATT_F32 (tests): the prompt attention's P V in FP32 (1), and Q K^T too (2)
     uint64_t buf_bytes = 0;   // the engine's own buffers (the plan's "buffers" line)
 
     // ---- sessions (conversation states): one for --tokens / a single-request server, --batch N keeps N
@@ -921,6 +1026,9 @@ struct Engine {
     __half *x16 = nullptr, *xs16 = nullptr, *a16 = nullptr, *q16 = nullptr, *k16 = nullptr, *v16 = nullptr, *p16 = nullptr;
     float *att_s = nullptr, *pacc = nullptr, *pm = nullptr, *pl = nullptr, *amv = nullptr;
     int32_t* ami = nullptr;
+    size_t att_floats = 0;                        // the prompt attention's score budget (one KV head's G query heads)
+    __half *gk16 = nullptr, *gv16 = nullptr;      // --kv int8: one global KV head's K / V as FP16 (the prompt GEMMs)
+    float *gkf = nullptr, *gvf = nullptr;         // STRATA_G4_ATT_F32: one KV head's K / V as FP32
     int nchunk_g = 0, nchunk_s = 0;
     int stage_rows = 0;   // the sliding layers' prompt staging: window - 1 + tmax rows
 
@@ -950,11 +1058,12 @@ struct Engine {
         CK(cudaMallocHost(&h_cnt, 256 * 4));
         x = dalloc<float>(T * N); h = dalloc<float>(T * N); o = dalloc<float>(T * N); h1 = dalloc<float>(T * N);
         h2 = dalloc<float>(T * N); rin = dalloc<float>(T * N); mlp = dalloc<float>(T * N); hfin = dalloc<float>(T * N);
-        qr = dalloc<float>(T * NQ); kr = dalloc<float>(T * NK); vr = dalloc<float>(T * NK); q = dalloc<float>(T * NQ);
+        qr = dalloc<float>(T * NQ); kr = dalloc<float>(T * NK); vr = dalloc<float>(T * NK);
+        q = qr;   // k_attn_prep writes each q head where it read it
         att = dalloc<float>(T * NQ);
         gb = dalloc<float>(T * m->FF); ub = dalloc<float>(T * m->FF);
         lr = dalloc<float>(T * m->E); wts = dalloc<float>(T * Kx); ids = dalloc<int32_t>(T * Kx);
-        gu = dalloc<float>(T * Kx * 2 * m->FFE); parts = dalloc<float>(T * Kx * N);
+
         cnt = dalloc<int32_t>(256); cur_d = dalloc<int32_t>(256);
         src_tok = dalloc<int32_t>(T * Kx); row_of = dalloc<int32_t>(T * Kx);
         logits = dalloc<float>((size_t) kGemmT * m->vocab); pick = dalloc<int32_t>(kGemmT);
@@ -963,20 +1072,45 @@ struct Engine {
         xq = dalloc<uint8_t>(K::native_q8_1_bytes(max_in, 1) * kGemmT);
         aq = dalloc<uint8_t>(K::native_q8_1_bytes(m->FFE, 1) * kGemmT * Kx);
         x16 = dalloc<__half>(T * (size_t) max_in);
-        xs16 = dalloc<__half>(T * Kx * N);
-        a16 = dalloc<__half>(T * Kx * m->FFE);
+
         q16 = dalloc<__half>(T * NQ);
         stage_rows = m->swa - 1 + tmax;
         k16 = dalloc<__half>((size_t) m->hkv_s * stage_rows * m->hd_s);
         v16 = dalloc<__half>((size_t) m->hkv_s * stage_rows * m->hd_s);
-        att_s = dalloc<float>(kAttScoreFloats);
-        p16 = dalloc<__half>(kAttScoreFloats);
         nchunk_g = (ctx + kChunkG - 1) / kChunkG;
         nchunk_s = (m->swa + kChunkS - 1) / kChunkS;
-        const size_t prow = (size_t) kGemmT * m->H * std::max(nchunk_g, nchunk_s);
-        pacc = dalloc<float>(prow * m->hd_g);
-        pm = dalloc<float>(prow);
-        pl = dalloc<float>(prow);
+        {
+            // one region for two phases of a layer that never overlap: the attention (a prompt chunk's scores and FP16
+            // probabilities, or a decode batch's split-K partials) and then the experts (a prompt chunk's gate/up and
+            // down rows and their FP16 inputs, or a decode batch's)
+            auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+            const size_t FFE = (size_t) m->FFE, ne = T * Kx;
+            const size_t b_gu = al(ne * 2 * FFE * 4), b_parts = al(ne * N * 4), b_xs = al(ne * N * 2), b_a = al(ne * FFE * 2);
+            const size_t exp_b = b_gu + b_parts + b_xs + b_a;
+            const size_t prow = (size_t) kGemmT * m->H * std::max(nchunk_g, nchunk_s);
+            const size_t dec_b = al(prow * m->hd_g * 4) + 2 * al(prow * 4);
+            const int G = m->H / m->hkv_g;
+            att_floats = std::max<size_t>((size_t) G * ((ctx + 7) / 8 * 8), std::min<size_t>(exp_b / 6, (size_t) 24 << 20));
+            const size_t att_b = al(att_floats * 4) + al(att_floats * 2);
+            uint8_t* arena = dalloc<uint8_t>(std::max({exp_b, dec_b, att_b}));
+            att_s = reinterpret_cast<float*>(arena);
+            p16 = reinterpret_cast<__half*>(arena + al(att_floats * 4));
+            pacc = reinterpret_cast<float*>(arena);
+            pm = reinterpret_cast<float*>(arena + al(prow * m->hd_g * 4));
+            pl = reinterpret_cast<float*>(arena + al(prow * m->hd_g * 4) + al(prow * 4));
+            gu = reinterpret_cast<float*>(arena);
+            parts = reinterpret_cast<float*>(arena + b_gu);
+            xs16 = reinterpret_cast<__half*>(arena + b_gu + b_parts);
+            a16 = reinterpret_cast<__half*>(arena + b_gu + b_parts + b_xs);
+        }
+        if (kvq) {
+            gk16 = dalloc<__half>((size_t) ctx * m->hd_g);
+            gv16 = dalloc<__half>((size_t) ctx * m->hd_g);
+        }
+        if (att_f32) {
+            if (att_f32 >= 2) gkf = dalloc<float>((size_t) std::max(ctx, stage_rows) * m->hd_g);
+            gvf = dalloc<float>((size_t) std::max(ctx, stage_rows) * m->hd_g);
+        }
         d_rpos = dalloc<int32_t>(kGemmT);
         d_rslot = dalloc<int32_t>(kGemmT);
         // the prompt GEMMs' dequant scratch: the largest dense matrix (attn_q / attn_output of a global layer)
@@ -993,22 +1127,28 @@ struct Engine {
             Sess& ss = sess[(size_t) s];
             ss.kc.assign((size_t) m->n_layer, nullptr);
             ss.vc.assign((size_t) m->n_layer, nullptr);
+            // bytes of one layer's K (or V) block for n cells: fp16, or int8 codes then one float scale per row
+            auto blk = [&](const Layer& L, size_t n) {
+                const size_t rows = (size_t) L.hkv * n;
+                return kvq ? (rows * L.hd + rows * 4 + 255) / 256 * 256 : rows * L.hd * 2;
+            };
             size_t ring = 0;
             for (const Layer& L : m->layers)
-                if (!L.global) ring += (size_t) L.hkv * W * L.hd * 2;
-            ss.ring = dalloc<__half>(ring);
-            ss.ring_bytes = ring * sizeof(__half);
+                if (!L.global) ring += 2 * blk(L, (size_t) W);
+            uint8_t* rb = dalloc<uint8_t>(ring);
+            ss.ring = reinterpret_cast<__half*>(rb);
+            ss.ring_bytes = ring;
             size_t off = 0;
             for (int l = 0; l < m->n_layer; ++l) {
                 const Layer& L = m->layers[(size_t) l];
                 if (L.global) {
-                    ss.kc[(size_t) l] = dalloc<__half>((size_t) L.hkv * ctx * L.hd);
-                    ss.vc[(size_t) l] = dalloc<__half>((size_t) L.hkv * ctx * L.hd);
+                    ss.kc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
+                    ss.vc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
                 } else {
-                    ss.kc[(size_t) l] = ss.ring + off;
-                    off += (size_t) L.hkv * W * L.hd;
-                    ss.vc[(size_t) l] = ss.ring + off;
-                    off += (size_t) L.hkv * W * L.hd;
+                    ss.kc[(size_t) l] = reinterpret_cast<__half*>(rb + off);
+                    off += blk(L, (size_t) W);
+                    ss.vc[(size_t) l] = reinterpret_cast<__half*>(rb + off);
+                    off += blk(L, (size_t) W);
                 }
                 ktab[(size_t) l * n_sess + s] = ss.kc[(size_t) l];
                 vtab[(size_t) l * n_sess + s] = ss.vc[(size_t) l];
@@ -1067,21 +1207,26 @@ struct Engine {
             if (L.global) {
                 const int nc = graph_mode || rows_mode ? nchunk_g : (int) std::min<int64_t>(nchunk_g, (p0 + T + kChunkG - 1) / kChunkG);
                 if (G != 8 || HD != 512) { std::fprintf(stderr, "strata-gemma4: global layer geometry\n"); std::exit(1); }
-                k_attn_dec<512, 8, kChunkG><<<dim3(nc, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, pos0, 0, nchunk_g, pacc, pm, pl, rs);
+                if (kvq) k_attn_dec<512, 8, kChunkG, true><<<dim3(nc, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, 0, nchunk_g, pacc, pm, pl, rs);
+                else k_attn_dec<512, 8, kChunkG, false><<<dim3(nc, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, 0, nchunk_g, pacc, pm, pl, rs);
                 k_attn_merge<<<T * H, 256, 0, st>>>(pacc, pm, pl, H, HD, pos0, 0, kChunkG, nchunk_g, att, rs);
             } else {
                 if (G != 2 || HD != 256) { std::fprintf(stderr, "strata-gemma4: sliding layer geometry\n"); std::exit(1); }
-                k_attn_dec<256, 2, kChunkS><<<dim3(nchunk_s, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, pos0, win, nchunk_s, pacc, pm, pl, rs);
+                if (kvq) k_attn_dec<256, 2, kChunkS, true><<<dim3(nchunk_s, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, win, nchunk_s, pacc, pm, pl, rs);
+                else k_attn_dec<256, 2, kChunkS, false><<<dim3(nchunk_s, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, win, nchunk_s, pacc, pm, pl, rs);
                 k_attn_merge<<<T * H, 256, 0, st>>>(pacc, pm, pl, H, HD, pos0, win, kChunkS, nchunk_s, att, rs);
             }
             return;
         }
-        // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs per KV head (its G query heads one strided batch)
+        // a prompt chunk, one KV head at a time: scores = Q K^T (its G query heads one strided batch, FP16 operands,
+        // FP32 sums), the masked softmax, out = P V with FP16 probabilities.  --kv int8 dequantizes the head's cells
+        // first; STRATA_G4_ATT_F32 (tests) keeps P and V in FP32 (1) and Q and K too (2)
         const int P = (int) p0 + T;
         const __half* Kb;
         const __half* Vb;
         int R, kpos0;
-        size_t kstride;   // halves between KV heads
+        size_t kstride;   // halves between KV heads (fp16 operands in place)
+        const bool cache_q8 = L.global && kvq;   // (the sliding layers' staging rows are FP16 whatever --kv says)
         if (L.global) {
             Kb = ss.kc[(size_t) li];
             Vb = ss.vc[(size_t) li];
@@ -1096,27 +1241,42 @@ struct Engine {
             kstride = (size_t) stage_rows * HD;
         }
         const int ldp = (R + 7) / 8 * 8;
-        const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
-        to16(q, (int64_t) T * H * HD, q16);
+        const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (att_floats / ((size_t) G * ldp))));
+        if (att_f32 < 2) to16(q, (int64_t) T * H * HD, q16);
         const float one = 1.0f, zero = 0.0f;
-        for (int t0 = 0; t0 < T; t0 += tq) {
-            const int nt = std::min(tq, T - t0);
-            for (int kvh = 0; kvh < HKV; ++kvh) {
-                const __half* Kh = Kb + (size_t) kvh * kstride;
-                const __half* Qh = q16 + ((size_t) t0 * H + (size_t) kvh * G) * HD;
-                float* Sh = att_s + (size_t) kvh * G * nt * ldp;
-                CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, R, nt, HD, &one, Kh, CUDA_R_16F, HD, 0, Qh,
-                                              CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp, (long long) nt * ldp, G,
-                                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-            }
-            k_softmax_mask<<<dim3(nt, H), 256, 0, st>>>(att_s, p16, ldp, nt, R, (int) p0 + t0, kpos0, win);
-            for (int kvh = 0; kvh < HKV; ++kvh) {
-                const __half* Vh = Vb + (size_t) kvh * kstride;
-                const __half* Sh = p16 + (size_t) kvh * G * nt * ldp;
+        for (int kvh = 0; kvh < HKV; ++kvh) {
+            // this head's operands
+            const __half* Kh = Kb + (size_t) kvh * kstride;
+            const __half* Vh = Vb + (size_t) kvh * kstride;
+            const size_t rows = L.global ? (size_t) HKV * ctx : (size_t) HKV * stage_rows;
+            const size_t row0 = L.global ? (size_t) kvh * ctx : (size_t) kvh * stage_rows;
+            if (att_f32 >= 2) k_kv_rows<<<R, HD / 2, 0, st>>>(Kb, cache_q8, rows, row0, HD, nullptr, gkf);
+            else if (cache_q8) { k_kv_rows<<<R, HD / 2, 0, st>>>(Kb, 1, rows, row0, HD, gk16, nullptr); Kh = gk16; }
+            if (att_f32 >= 1) k_kv_rows<<<R, HD / 2, 0, st>>>(Vb, cache_q8, rows, row0, HD, nullptr, gvf);
+            else if (cache_q8) { k_kv_rows<<<R, HD / 2, 0, st>>>(Vb, 1, rows, row0, HD, gv16, nullptr); Vh = gv16; }
+            for (int t0 = 0; t0 < T; t0 += tq) {
+                const int nt = std::min(tq, T - t0);
                 float* Oh = att + ((size_t) t0 * H + (size_t) kvh * G) * HD;
-                CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, R, &one, Vh, CUDA_R_16F, HD, 0, Sh,
-                                              CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F, H * HD, HD, G,
-                                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                if (att_f32 >= 2) {
+                    const float* Qf = q + ((size_t) t0 * H + (size_t) kvh * G) * HD;
+                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_T, CUBLAS_OP_N, R, nt, HD, &one, gkf, HD, 0, Qf, H * HD, HD,
+                                                 &zero, att_s, ldp, (long long) nt * ldp, G));
+                } else {
+                    const __half* Qh = q16 + ((size_t) t0 * H + (size_t) kvh * G) * HD;
+                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, R, nt, HD, &one, Kh, CUDA_R_16F, HD, 0, Qh,
+                                                  CUDA_R_16F, H * HD, HD, &zero, att_s, CUDA_R_32F, ldp, (long long) nt * ldp, G,
+                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                }
+                k_softmax_mask<<<dim3(nt, G), 256, 0, st>>>(att_s, att_f32 >= 1 ? nullptr : p16, ldp, nt, R, (int) p0 + t0,
+                                                            kpos0, win);
+                if (att_f32 >= 1) {
+                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, R, &one, gvf, HD, 0, att_s, ldp,
+                                                 (long long) nt * ldp, &zero, Oh, H * HD, HD, G));
+                } else {
+                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, R, &one, Vh, CUDA_R_16F, HD, 0, p16,
+                                                  CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F, H * HD, HD, G,
+                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                }
             }
         }
     }
@@ -1152,7 +1312,7 @@ struct Engine {
             stage_off = (int) (p0 - stage_lo);
             if (stage_off > 0)
                 k_ring_gather<<<dim3(stage_off, HKV), HD / 2, 0, st>>>(ss.kc[(size_t) li], ss.vc[(size_t) li], W, stage_lo, k16,
-                                                                     v16, stage_rows, HD);
+                                                                     v16, stage_rows, HD, kvq);
             kdst = k16;
             vdst = v16;
             kv_stride = stage_rows;
@@ -1167,13 +1327,13 @@ struct Engine {
         k_attn_prep<<<dim3(H + 2 * HKV, T), HD / 2, 0, st>>>(qr, kr, vsrc, NQ, NKV, NKV, L.q_norm, L.k_norm,
                                                              L.global ? m->rope_freqs : nullptr, L.theta_scale, q, kdst, vdst,
                                                              H, HKV, HD, pos0, L.global ? ctx : W, kv_stride, stage_off,
-                                                             m->eps, rs);
+                                                             m->eps, rs, kvq);
         attention(li, T, p0, graph_mode, stage_lo);
         if (big && !L.global) {   // the chunk's K / V (its last W rows) into the ring
             const int R = (int) (p0 + T - stage_lo);
             const int r0 = std::max(stage_off, R - W);
             k_ring_scatter<<<dim3(R - r0, HKV), HD / 2, 0, st>>>(k16, v16, stage_rows, r0, stage_lo, ss.kc[(size_t) li],
-                                                                ss.vc[(size_t) li], W, HD);
+                                                                ss.vc[(size_t) li], W, HD, kvq);
         }
         // the output projection
         if (big) {
@@ -1848,7 +2008,7 @@ struct Serve {
 
 double gib(uint64_t b) { return (double) b / (double) (1ull << 30); }
 
-void print_info(const Model& m, const std::string& path, int ctx, int chunk, int n_sess) {
+void print_info(const Model& m, const std::string& path, int ctx, int chunk, int n_sess, bool q8) {
     std::printf("strata-gemma4: %s\n", path.c_str());
     std::printf("  family: %s (architecture %s)\n", strata::model_family_title(strata::ModelFamily::Gemma4),
                 strata::model_family_arch(strata::ModelFamily::Gemma4));
@@ -1867,8 +2027,8 @@ void print_info(const Model& m, const std::string& path, int ctx, int chunk, int
                 "trained context %lld\n", m.base_g, m.base_s, m.eps, m.softcap, m.vocab, (long long) m.ctx_train);
     std::printf("  end of generation ids: 1 <eos>, 106 <turn|>, 50 <|tool_response>\n");
     uint64_t g = 0, r = 0;
-    kv_bytes(m, ctx, g, r);
-    std::printf("  memory plan (--max-context %d, --chunk %d, %d session(s), K/V fp16):\n", ctx, chunk, n_sess);
+    kv_bytes(m, ctx, g, r, q8);
+    std::printf("  memory plan (--max-context %d, --chunk %d, %d session(s), K/V %s):\n", ctx, chunk, n_sess, q8 ? "int8" : "fp16");
     std::printf("    weights            %8.2f GiB (every tensor in its file type)\n", gib(m.dev_bytes));
     std::printf("    K/V per session    %8.2f GiB = global %.2f (5 layers x %d cells) + sliding ring %.2f (%d cells)\n",
                 gib(g + r), gib(g), ctx, gib(r), m.swa + kRingExtra);
@@ -1880,7 +2040,7 @@ void print_info(const Model& m, const std::string& path, int ctx, int chunk, int
 
 int strata::gemma4::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, tokens_file, dump_layers;
-    int ctx = 32768, chunk = 512, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0;
+    int ctx = 32768, chunk = 512, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1909,8 +2069,10 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--batch" || a == "--slots" || a == "--parallel") batch = std::atoi(next().c_str());
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             const std::string v = a == "--kv" ? next() : a.substr(5);
-            if (v != "fp16" && v != "f16" && v != "half") {
-                std::fprintf(stderr, "strata-gemma4: --kv takes fp16 (the only K / V width of this engine so far), not %s\n", v.c_str());
+            if (v == "fp16" || v == "f16" || v == "half") kvq = 0;
+            else if (v == "int8" || v == "q8" || v == "fp8") kvq = 1;   // opt-in: int8 codes, one scale per (KV head, cell)
+            else {
+                std::fprintf(stderr, "strata-gemma4: --kv takes fp16 (the default) or int8, not %s\n", v.c_str());
                 return 2;
             }
         } else if (serve_mode && a.rfind("--", 0) == 0) {
@@ -1920,7 +2082,7 @@ int strata::gemma4::run(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: strata-gemma4 --model GGUF [--max-context 32768] [--chunk 512] [--kv fp16] [--batch N] [--no-graph]\n"
+                         "usage: strata-gemma4 --model GGUF [--max-context 32768] [--chunk 512] [--kv fp16|int8] [--batch N] [--no-graph]\n"
                          "       (--serve | --info | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N --bench-tg N)\n");
             return 2;
         }
@@ -1938,22 +2100,25 @@ int strata::gemma4::run(int argc, char** argv) {
         return 1;
     }
     if (info) {
-        print_info(m, model, ctx, chunk, n_sess);
+        print_info(m, model, ctx, chunk, n_sess, kvq != 0);
         return 0;
     }
     std::fprintf(stderr, "strata-gemma4: %s: %zu tensors mapped, %.2f GiB on the GPU in %.1f s\n", model.c_str(), m.n_tensors,
                  gib(m.dev_bytes), ms_since(t0) / 1000.0);
     Engine E;
     E.use_graph = graph && dump_layers.empty();
+    E.kvq = kvq;
+    if (const char* v = std::getenv("STRATA_G4_ATT_F32")) E.att_f32 = std::max(0, std::min(2, std::atoi(v)));
     E.init(m, ctx, chunk, n_sess);
     {
         uint64_t g = 0, r = 0;
-        kv_bytes(m, ctx, g, r);
+        kv_bytes(m, ctx, g, r, kvq != 0);
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-gemma4: context %d, chunk %d, %d session(s): K/V %.2f GiB (global %.2f + rings %.2f per "
-                     "session), engine buffers and K/V %.2f GiB, %.2f GiB free of %.2f\n", ctx, E.tmax, n_sess,
-                     gib((g + r) * (uint64_t) n_sess), gib(g), gib(r), gib(E.buf_bytes), gib(fr), gib(tot));
+        std::fprintf(stderr, "strata-gemma4: context %d, chunk %d, %d session(s): K/V %s %.2f GiB (global %.2f + rings %.2f per "
+                     "session), engine buffers and K/V %.2f GiB, %.2f GiB free of %.2f%s\n", ctx, E.tmax, n_sess, kvq ? "int8" : "fp16",
+                     gib((g + r) * (uint64_t) n_sess), gib(g), gib(r), gib(E.buf_bytes), gib(fr), gib(tot),
+                     E.att_f32 ? " (STRATA_G4_ATT_F32: FP32 prompt attention)" : "");
     }
     E.reset();
     if (warm) E.warmup();
