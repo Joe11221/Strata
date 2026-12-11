@@ -1266,6 +1266,8 @@ struct Engine {
         if (heads > 0) head_rows(hfin + (size_t) (T - heads) * N, heads);
     }
     FILE* dump_layers = nullptr;
+    std::vector<int64_t> split_at;   // STRATA_G4_SPLIT_AT=a,b,..: chunk boundaries at these positions (tests: a fresh read
+                                     // with a resumed read's boundaries must give its exact state)
     std::vector<float> dump_rows;
     void head_rows(const float* hn, int n) {
         const int N = m->N;
@@ -1318,6 +1320,8 @@ struct Engine {
         for (int64_t i = 0; i < n;) {
             int64_t T = std::min<int64_t>(tmax, n - i);
             if (ckpt_at > pos && ckpt_at < pos + T) T = ckpt_at - pos;   // a chunk boundary at the checkpoint
+            for (int64_t b : split_at)                                    // STRATA_G4_SPLIT_AT (tests): more boundaries
+                if (b > pos && b < pos + T) T = b - pos;
             CK(cudaStreamSynchronize(st));
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
@@ -1509,6 +1513,19 @@ struct Serve {
     int read_windows = 1;
     int64_t ckpt_margin = 16;   // the checkpoint a prompt leaves: this many tokens before its end
 
+    bool trace = std::getenv("STRATA_G4_TRACE") != nullptr;   // tests: each emitted token's top-2 logprobs on stderr
+    std::vector<float> tl;
+    void trace_tok(const char* what, int row, int tok) {
+        if (!trace) return;
+        E.host_logits(tl, row);
+        int a = 0, b = -1;
+        for (int j = 1; j < (int) tl.size(); ++j) if (tl[(size_t) j] > tl[(size_t) a]) a = j;
+        for (int j = 0; j < (int) tl.size(); ++j) if (j != a && (b < 0 || tl[(size_t) j] > tl[(size_t) b])) b = j;
+        double z = 0;
+        for (float v : tl) z += std::exp((double) v - tl[(size_t) a]);
+        const double lz = std::log(z) + tl[(size_t) a];
+        std::fprintf(stderr, "trace %s tok %d top %d %.4f %d %.4f\n", what, tok, a, tl[(size_t) a] - lz, b, tl[(size_t) b] - lz);
+    }
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_G4_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
         if (const char* v = std::getenv("STRATA_G4_CKPT_MARGIN")) ckpt_margin = std::max(1, std::atoi(v));
@@ -1549,6 +1566,7 @@ struct Serve {
             } else {
                 y = E.rows_pick[r];
             }
+            trace_tok("BT", (int) r, y);
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
             sl.hist.push_back(y);
@@ -1714,6 +1732,7 @@ struct Serve {
                 E.host_logits(lg);
                 nx = sample(lg, smp, hist, rng);
             }
+            trace_tok("T", 0, nx);
             std::printf("T %d\n", nx);
             ++produced;
             hist.push_back(nx);
@@ -1750,6 +1769,7 @@ struct Serve {
                 nx = sample(lg, smp, hist, rng);
             }
             need_sample = smp.needs_logits();
+            trace_tok("T", 0, nx);
             std::printf("T %d\n", nx);
             std::fflush(stdout);
             ++produced;
@@ -1935,6 +1955,8 @@ int strata::gemma4::run(int argc, char** argv) {
     }
     E.reset();
     if (warm) E.warmup();
+    if (const char* v = std::getenv("STRATA_G4_SPLIT_AT"))
+        for (const int32_t b : parse_ids(v)) E.split_at.push_back(b);
     if (serve_mode) {
         Serve sv(E);
         return sv.run();

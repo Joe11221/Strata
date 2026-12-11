@@ -103,8 +103,14 @@ def main() -> int:
     r3 = e.gen(exact, a.n)
     r4 = e.gen(other, 8)
     r5 = e.gen(rerender, a.n)
-    res.update(r1=r1, r2=r2, r3=r3, r4=r4, r5=r5)
-    for k in ("r1", "r2", "r3", "r4", "r5"):
+    # (6) the exact continuation of what the session now holds (r5's prompt and every answer token it fed back): a pure
+    # extension, so every held token is reused
+    A5 = r5["tokens"]
+    held = rerender + A5[:-1]
+    r6 = e.gen(held + ([TURN_END] if A5[-1] != TURN_END else [A5[-1]]) + new_turn[1:], a.n)
+    res.update(r1=r1, r2=r2, r3=r3, r4=r4, r5=r5, r6=r6)
+    print(f"pure extension (r6): reused {r6.get('reuse')} of {len(held)} held tokens")
+    for k in ("r1", "r2", "r3", "r4", "r5", "r6"):
         r = res[k]
         print(f"{k}: {r['done']}  (prompt {r.get('prompt')}, reused {r.get('reuse')}, read {r.get('fresh')}, PP lines {r['pp_lines']})")
     same = r2["tokens"] == r5["tokens"]
