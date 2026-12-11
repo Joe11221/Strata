@@ -946,7 +946,7 @@ struct Engine {
         CB(cublasSetStream(blas, st));
         tok = dalloc<int32_t>(T);
         pos0 = dalloc<int32_t>(1);
-        CK(cudaMallocHost(&hpin, 64 * 4));
+        CK(cudaMallocHost(&hpin, 1024 * 4));   // [0, 64): small values (process, greedy, step_rows); [512, 768): expert offsets
         CK(cudaMallocHost(&h_cnt, 256 * 4));
         x = dalloc<float>(T * N); h = dalloc<float>(T * N); o = dalloc<float>(T * N); h1 = dalloc<float>(T * N);
         h2 = dalloc<float>(T * N); rin = dalloc<float>(T * N); mlp = dalloc<float>(T * N); hfin = dalloc<float>(T * N);
@@ -1219,8 +1219,8 @@ struct Engine {
             int32_t off[256];
             int acc = 0;
             for (int e = 0; e < E; ++e) { off[e] = acc; acc += h_cnt[e]; }
-            std::memcpy(hpin, off, (size_t) E * 4);
-            CK(cudaMemcpyAsync(cur_d, hpin, (size_t) E * 4, cudaMemcpyHostToDevice, st));
+            std::memcpy(hpin + 512, off, (size_t) E * 4);
+            CK(cudaMemcpyAsync(cur_d, hpin + 512, (size_t) E * 4, cudaMemcpyHostToDevice, st));
             k_scatter<<<grid1(n_ent), 256, 0, st>>>(ids, n_ent, Kx, cur_d, src_tok, row_of);
             k_gather_f16<<<n_ent, 256, 0, st>>>(h2, src_tok, N, xs16);
             for (int e = 0; e < E; ++e) {
@@ -1253,9 +1253,20 @@ struct Engine {
         for (int l = 0; l < m->n_layer; ++l) {
             const bool last = l + 1 == m->n_layer;
             layer(l, T, p0, graph_mode, last ? m->out_norm : m->layers[(size_t) l + 1].attn_norm, last ? hfin : h);
+            if (dump_layers) {   // --dump-layers (eager only): x after the layer, [pos][layer][n_embd] once the rows are in
+                CK(cudaStreamSynchronize(st));
+                std::vector<float> rows((size_t) T * N);
+                CK(cudaMemcpy(rows.data(), x, rows.size() * 4, cudaMemcpyDeviceToHost));
+                if (dump_rows.size() < (size_t) T * m->n_layer * N) dump_rows.resize((size_t) T * m->n_layer * N);
+                for (int t = 0; t < T; ++t)
+                    std::memcpy(dump_rows.data() + ((size_t) t * m->n_layer + l) * N, rows.data() + (size_t) t * N, (size_t) N * 4);
+            }
         }
+        if (dump_layers) std::fwrite(dump_rows.data(), 4, (size_t) T * m->n_layer * N, dump_layers);
         if (heads > 0) head_rows(hfin + (size_t) (T - heads) * N, heads);
     }
+    FILE* dump_layers = nullptr;
+    std::vector<float> dump_rows;
     void head_rows(const float* hn, int n) {
         const int N = m->N;
         quant(hn, N, n, xq);
@@ -1845,7 +1856,7 @@ void print_info(const Model& m, const std::string& path, int ctx, int chunk, int
 }  // namespace
 
 int strata::gemma4::run(int argc, char** argv) {
-    std::string model, tokens, force, dump_full;
+    std::string model, tokens, force, dump_full, tokens_file, dump_layers;
     int ctx = 32768, chunk = 512, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
@@ -1867,6 +1878,8 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--n") n_gen = std::atoi(next().c_str());
         else if (a == "--force") force = next();
         else if (a == "--dump-full-logits") dump_full = next();
+        else if (a == "--tokens-file") tokens_file = next();   // one prompt of ids per line: "gen[i]:" lines, a fresh state each
+        else if (a == "--dump-layers") dump_layers = next();   // x after every layer, [pos][layer][n_embd] f32 (eager)
         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
         else if (a == "--no-warmup") warm = false;
@@ -1908,7 +1921,7 @@ int strata::gemma4::run(int argc, char** argv) {
     std::fprintf(stderr, "strata-gemma4: %s: %zu tensors mapped, %.2f GiB on the GPU in %.1f s\n", model.c_str(), m.n_tensors,
                  gib(m.dev_bytes), ms_since(t0) / 1000.0);
     Engine E;
-    E.use_graph = graph;
+    E.use_graph = graph && dump_layers.empty();
     E.init(m, ctx, chunk, n_sess);
     {
         uint64_t g = 0, r = 0;
@@ -1949,6 +1962,44 @@ int strata::gemma4::run(int argc, char** argv) {
         }
         return 0;
     }
+    if (!dump_layers.empty()) E.dump_layers = std::fopen(dump_layers.c_str(), "wb");
+    if (!tokens_file.empty()) {
+        std::FILE* tf = std::fopen(tokens_file.c_str(), "r");
+        if (!tf) { std::fprintf(stderr, "strata-gemma4: cannot open %s\n", tokens_file.c_str()); return 2; }
+        std::string line;
+        int idx = 0;
+        for (int ch = std::fgetc(tf);; ch = std::fgetc(tf)) {
+            if (ch != '\n' && ch != EOF) { line += (char) ch; continue; }
+            const std::vector<int32_t> pr = parse_ids(line.c_str());
+            line.clear();
+            if (!pr.empty()) {
+                E.reset();
+                const auto b0 = Clock::now();
+                E.process(pr.data(), (int64_t) pr.size(), [](int64_t) {});
+                const double pms = ms_since(b0);
+                std::vector<int32_t> g;
+                const auto b1 = Clock::now();
+                for (int i = 0; i < n_gen; ++i) {
+                    const int a = E.greedy();
+                    g.push_back(a);
+                    if (i + 1 == n_gen || (int64_t) pr.size() + i + 1 >= ctx) break;
+                    const int32_t nx = a;
+                    E.process(&nx, 1, [](int64_t) {});
+                }
+                std::printf("gen[%d]:", idx);
+                for (int t : g) std::printf(" %d", t);
+                std::printf("\n");
+                std::fflush(stdout);
+                std::fprintf(stderr, "strata-gemma4: [%d] prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms "
+                             "(%.1f tok/s)\n", idx, pr.size(), pms, pr.size() / (pms / 1000.0), g.size(), ms_since(b1),
+                             g.size() / (ms_since(b1) / 1000.0));
+                ++idx;
+            }
+            if (ch == EOF) break;
+        }
+        std::fclose(tf);
+        return 0;
+    }
     const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
     if (prompt.empty()) { std::fprintf(stderr, "strata-gemma4: --tokens, --serve, --info or --bench-pp is required\n"); return 2; }
     if ((int64_t) prompt.size() + n_gen > ctx) { std::fprintf(stderr, "strata-gemma4: prompt + --n exceeds the context\n"); return 2; }
@@ -1972,6 +2023,7 @@ int strata::gemma4::run(int argc, char** argv) {
         E.process(&nx, 1, [](int64_t) {});
     }
     if (ff) std::fclose(ff);
+    if (E.dump_layers) std::fclose(E.dump_layers);
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");
