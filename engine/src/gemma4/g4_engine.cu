@@ -1577,8 +1577,9 @@ struct Serve {
         const size_t last = ids.size() - 1;   // the last prompt token is always read (its logits pick the first)
         if (L > last) L = last;
         if (L == ss.live.size()) return L;
-        // the ring holds positions [P - W, P) of the held run P = live.size(): positions [L - window + 1, L) are needed
-        if ((int64_t) L - (E.m->swa - 1) >= (int64_t) ss.live.size() - E.W) return L;
+        // the ring holds positions [max(0, P - W), P) of the held run P = live.size(); resuming at L needs
+        // [max(0, L - window + 1), L) of them
+        if (std::max<int64_t>(0, (int64_t) L - (E.m->swa - 1)) >= std::max<int64_t>(0, (int64_t) ss.live.size() - E.W)) return L;
         const int64_t p = E.ckpt_at_or_below(ss, (int64_t) L);
         return p > 0 ? (size_t) p : 0;
     }
