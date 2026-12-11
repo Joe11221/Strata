@@ -69,6 +69,8 @@ class ChatTemplate:
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
+        from serve import gemma4_dialect as _gemma4_dialect
+        self._is_gemma4 = _gemma4_dialect.is_gemma4_template(self.source)        # Gemma 4 (serve/gemma4_dialect.py): wrapped tools, named tool results, enable_thinking always set
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -90,6 +92,11 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_gemma4:                                    # Gemma 4: the template's shapes, and llama.cpp's open model turn after `<turn|>`
+            from serve import gemma4_dialect
+            rendered = self.template.render(messages=gemma4_dialect.prepare_messages(messages), tools=gemma4_dialect.prepare_tools(tools),
+                                            add_generation_prompt=add_generation_prompt, **gemma4_dialect.template_kwargs(kwargs))
+            return gemma4_dialect.finish_prompt(rendered, add_generation_prompt)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -157,6 +164,19 @@ class ChatTemplate:
                     "supports_tool_calls": ling_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_gemma4:                      # Gemma 4 (serve/gemma4_dialect.py): `<|tool_call>call:NAME{arg:<|"|>V<|"|>}<tool_call|>`
+            def gemma4_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'<|tool_call>call:strata_caps_call_{i}{{arg:<|"|>strata_caps_arg_{i}<|"|>}}<tool_call|>' in prompt
+                           and f"response:strata_caps_call_{i}{{" in prompt and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<|tool>declaration:")),
+                    "supports_tool_calls": gemma4_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": gemma4_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
@@ -232,6 +252,10 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
+    if family == "gemma4":                                   # Gemma 4: thinking on or off, no levels (serve/gemma4_dialect.py)
+        from serve import gemma4_dialect
+        EFFORT.update(gemma4_dialect.EFFORT)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -251,6 +275,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "gemma4":
+        from serve import gemma4_dialect
+        return gemma4_dialect.effort_kwargs(value)
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -751,6 +778,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         content = _check_parts(m.get("content"), f"messages[{i}].content",
                                TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
+        if role == "system" and _FAMILY == "gemma4" and isinstance(content, list):
+            # Gemma 4's template writes each text part of a system message trimmed and followed by a space (serve/gemma4_dialect.py)
+            out["content"] = [{"type": "text", "text": p.get("text", "")} for p in content
+                              if isinstance(p, dict) and p.get("type") in TEXT_PARTS and isinstance(p.get("text", ""), str)]
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
@@ -784,7 +815,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs = dict(_OFF_KWARGS)
-        elif k == "enable_thinking" and _FAMILY == "ling32":     # Ling's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
+        elif k == "enable_thinking" and _FAMILY in ("ling32", "gemma4"):     # Ling's and Gemma 4's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
             kwargs = {"enable_thinking": True}
         elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
@@ -3222,6 +3253,46 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+class Gemma4OutputParser(OutputParser):
+    """The parser for Gemma 4: the model writes its reasoning in a thought channel (`<|channel>thought ... <channel|>`) and its calls as
+    `<|tool_call>call:NAME{key:VALUE,...}<tool_call|>`; serve/gemma4_dialect.py splits the reasoning off (sent as reasoning events) and turns the
+    calls into the form OutputParser reads, and everything else (content, declared-tool rules, recovery) is OutputParser's.  The base parser
+    starts in the answer: the dialect opens the reasoning when the model opens the channel.  `thinking` here says that the PROMPT already opened
+    the channel (the template does that after a tool result with thinking on: serve passes gemma4_dialect.ids_end_in_thought)."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import gemma4_dialect
+        self._dialect = gemma4_dialect.Gemma4Dialect(in_thought=bool(thinking))
+
+    @property
+    def reasoning_now(self) -> bool:
+        """The model is inside its thought channel (the base parser's own state stays "content"; the server's thinking budget reads this)."""
+        return self._dialect.reasoning_now
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and self._dialect.clean
+
+    def _dispatch(self, chunks) -> list[Event]:
+        out: list[Event] = []
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            elif chunk:
+                out.extend(super().feed(chunk))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed("", final=True))
+        return out + super().finish(reason)
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
@@ -3234,4 +3305,6 @@ def parser_for_template(source: str | None):
         return Ling32OutputParser
     if kind == "inkling2":
         return InklingOutputParser
+    if kind == "gemma4":
+        return Gemma4OutputParser
     return JsonOutputParser if kind == "json" else OutputParser
