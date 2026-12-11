@@ -3286,7 +3286,10 @@ class Gemma4OutputParser(OutputParser):
         return out
 
     def feed(self, delta: str) -> list[Event]:
-        return self._dispatch(self._dialect.feed(delta))
+        out = self._dispatch(self._dialect.feed(delta))
+        if not delta:                    # OutputParser.finish feeds "" to release the text it held back: it must reach the base parser
+            out += super().feed("")
+        return out
 
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed("", final=True))

@@ -205,7 +205,7 @@ class Gemma4ServeE2E(unittest.TestCase):
             self.assertNotIn("<|think|>", prompt)
             self.assertEqual(head[0], "GEN")
             keys = dict(p.split("=", 1) for p in head[2:])
-            self.assertEqual((keys.get("temperature"), keys.get("top_p"), keys.get("top_k")), ("1", "0.95", "64"))     # the GGUF's own sampling
+            self.assertEqual((float(keys["temperature"]), float(keys["top_p"]), int(keys["top_k"])), (1.0, 0.95, 64))     # the GGUF's own sampling
             args = h.engine_args()
             self.assertEqual(args["ignored"], [])                                                   # serve passes no flag strata-q36 does not take
             self.assertEqual(args["opts"].get("--kv"), "fp16")
