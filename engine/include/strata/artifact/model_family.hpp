@@ -19,6 +19,9 @@ enum class ModelFamily {
     Hy4Flash,     ///< Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2)
     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
     Ling32Air,    ///< inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE with FWHT-128 slabs, .strata v1.1)
+    Gemma4,       ///< Google Gemma 4 26B-A4B (gemma4): sliding/global attention 5:1, 128-expert GELU MoE beside a dense FFN.
+                  ///< Recognised only where STRATA_GEMMA4 is defined (the opt-in strata-gemma4 target, -DSTRATA_BUILD_GEMMA4=ON):
+                  ///< every other build reads a gemma4 file exactly as before (Unknown).
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
@@ -28,6 +31,9 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
     // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3
     if (arch == "bailing_moe_v3" || arch == "bailing_moe_v3_vl" || arch == "bailing_moe_v3_vision" || arch == "ling_3_2_air") return ModelFamily::Ling32Air;
+#if defined(STRATA_GEMMA4)
+    if (arch == "gemma4") return ModelFamily::Gemma4;
+#endif
     return ModelFamily::Unknown;
 }
 
@@ -44,6 +50,10 @@ inline const char* model_family_arch(ModelFamily f) {
         return "inkling2_loop";
     case ModelFamily::Ling32Air:
         return "bailing_moe_v3";
+#if defined(STRATA_GEMMA4)
+    case ModelFamily::Gemma4:
+        return "gemma4";
+#endif
     default:
         return "";
     }
@@ -62,6 +72,10 @@ inline const char* model_family_title(ModelFamily f) {
         return "Thinking Machines Inkling 2 Mini";
     case ModelFamily::Ling32Air:
         return "Ling-3.2-Air";
+#if defined(STRATA_GEMMA4)
+    case ModelFamily::Gemma4:
+        return "Gemma 4 26B-A4B";
+#endif
     default:
         return "an unknown model";
     }

@@ -1,0 +1,2398 @@
+// src/gemma4/g4_engine.cu - strata-gemma4: the engine path for Gemma 4 26B-A4B (GGUF architecture gemma4), text only,
+// one CUDA card (the target is a Tesla P100 16 GB, sm_60).  Opt-in: built only with -DSTRATA_BUILD_GEMMA4=ON, so the
+// default build and every other family are untouched.  The forward pass is docs/GEMMA4.md's (llama.cpp's
+// src/models/gemma4.cpp and build_moe_ffn are the reference):
+//
+//   * weights straight from the GGUF, every main weight in its published type (Q4_0 projections and experts, the Q6_K
+//     token table that is also the output head, the F32 norms, router and scales): nothing is re-encoded;
+//   * 30 layers, sandwich norms; 25 sliding-window layers (head 256, 8 KV heads, window 1024, rope base 1e4) and 5 global
+//     layers (head 512, 2 KV heads, V = K before the K norm, proportional rope from rope_freqs, base 1e6); attention
+//     scale 1.0; V RMS-normed without a weight;
+//   * the K / V of the global layers for the whole context, of the sliding layers in a ring of 1024 + 8 cells per
+//     session (the window and one decode batch), FP16;
+//   * a dense GELU FFN beside a 128-expert top-8 GELU MoE (softmax router on rms(x) / sqrt(n) * scale, the 8 weights
+//     renormalised, one down scale per expert folded into the weight), the final logit softcap 30;
+//   * decode (T <= 8 rows) on the native MMVQ (Q4_0, Q6_K) and this file's grouped Q4_0 expert kernels, captured in a
+//     CUDA graph for one token; the prompt in chunks of --chunk tokens on FP16 GEMMs (prefill::Gemm::native, the GGUF
+//     blocks dequantized) and cuBLAS attention.
+//
+// Modes and protocol are strata-q36's (src/qwen35/q36_engine.cu): --serve (serve/server.py's READY / GEN / T / DONE /
+// STOP / PP lines), --tokens IDS [--n N] [--force IDS] [--dump-full-logits F] (the kl.py interface), --bench-pp N /
+// --bench-tg N, and --info (the file's map and the memory plan, no GPU needed).
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/model_family.hpp"
+#include "strata/gemma4/engine.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/prefill/gemm.hpp"
+#include "strata/qwen35/sampling.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+namespace {
+
+namespace K = strata::kernels;
+
+#define CK(x)                                                                                                          \
+    do {                                                                                                               \
+        cudaError_t e_ = (x);                                                                                          \
+        if (e_ != cudaSuccess) {                                                                                       \
+            std::fprintf(stderr, "strata-gemma4: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__,      \
+                         __LINE__);                                                                                    \
+            std::exit(1);                                                                                              \
+        }                                                                                                              \
+    } while (0)
+#define CB(x)                                                                                                          \
+    do {                                                                                                               \
+        if ((x) != CUBLAS_STATUS_SUCCESS) {                                                                            \
+            std::fprintf(stderr, "strata-gemma4: %s failed (%s:%d)\n", #x, __FILE__, __LINE__);                        \
+            std::exit(1);                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+constexpr int kGemmT = 8;          // a batch above this many rows runs its projections as GEMMs (the prompt path)
+constexpr int kRingExtra = kGemmT;  // ring cells beyond the window: one decode batch of one session writes ahead
+constexpr int kChunkG = 256;       // decode attention: cells per split-K chunk on the global layers
+constexpr int kChunkS = 64;        // ... on the sliding layers (the window is 1024 cells: 16 chunks)
+constexpr int kArgBlocks = 128;
+
+// ------------------------------------------------------------------------------------------------ device helpers
+struct Q40 {
+    __half d;
+    uint8_t qs[16];
+};
+struct Q81 {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q40) == 18, "Q4_0 block");
+static_assert(sizeof(Q81) == 36, "q8_1 block");
+
+__device__ __forceinline__ float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+/// The sum over the block (blockDim.x a multiple of 32, <= 1024); every thread gets it.  Every thread must call it.
+__device__ float block_sum(float v) {
+    __shared__ float sh[32];
+    v = warp_sum(v);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) sh[w] = v;
+    __syncthreads();
+    float r = l < (int) ((blockDim.x + 31) >> 5) ? sh[l] : 0.f;
+    return warp_sum(r);
+}
+__device__ float block_max(float v) {
+    __shared__ float sh[32];
+    v = warp_max(v);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) sh[w] = v;
+    __syncthreads();
+    float r = l < (int) ((blockDim.x + 31) >> 5) ? sh[l] : -INFINITY;
+    return warp_max(r);
+}
+/// --kv int8: a cache block of `rows` rows (KV heads x cells) of HD int8 codes, then the scales: one float per 32 values
+/// (amax / 127, llama.cpp's q8_0 granularity), [row][HD / 32].
+__device__ __forceinline__ float* q8_scale(void* base, size_t rows, int HD) {
+    return reinterpret_cast<float*>(reinterpret_cast<int8_t*>(base) + rows * (size_t) HD);
+}
+__device__ __forceinline__ const float* q8_scale(const void* base, size_t rows, int HD) {
+    return reinterpret_cast<const float*>(reinterpret_cast<const int8_t*>(base) + rows * (size_t) HD);
+}
+/// ggml's GELU (the tanh form, ggml-cuda unary.cu).
+__device__ __forceinline__ float gelu_t(float x) {
+    const float A = 0.044715f, S = 0.79788456080286535587989211986876f;
+    return 0.5f * x * (1.0f + tanhf(S * x * (1.0f + A * x * x)));
+}
+__device__ __forceinline__ int load_b2(const uint8_t* p, int i) {
+    const uint16_t* q = reinterpret_cast<const uint16_t*>(p);
+    return (int) q[2 * i] | ((int) q[2 * i + 1] << 16);
+}
+/// Half of a Q4_0 block (iqs 0 or 2) times a q8_1 block: llama.cpp's vec_dot_q4_0_q8_1 with VDR 2 (the two halves
+/// together give the block's exact product).
+__device__ __forceinline__ float dot_q4_q81(const Q40* __restrict__ w, const Q81* __restrict__ x, int iqs) {
+    int sumi = 0;
+    const int* xq = reinterpret_cast<const int*>(x->qs);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v = load_b2(w->qs, iqs + i);
+        sumi = STRATA_DP4A((v >> 0) & 0x0f0f0f0f, xq[iqs + i], sumi);
+        sumi = STRATA_DP4A((v >> 4) & 0x0f0f0f0f, xq[iqs + i + 4], sumi);
+    }
+    const float2 ds = __half22float2(x->ds);
+    return __half2float(w->d) * ((float) sumi * ds.x - 4.0f * ds.y);
+}
+
+// ------------------------------------------------------------------------------------------------ kernels
+/// x[r] = emb[r] * s; h[r] = rms(x[r]) * w.  grid T, block 256.
+__global__ void k_embed_post(float* x, float s, const float* w, float* h, int n, float eps) {
+    float* xr = x + (size_t) blockIdx.x * n;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = xr[i] * s;
+        xr[i] = v;
+        ss += v * v;
+    }
+    ss = block_sum(ss);
+    const float r = rsqrtf(ss / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) h[(size_t) blockIdx.x * n + i] = xr[i] * r * w[i];
+}
+
+/// Batch rows from several sessions (--batch): row t is session slot[t] at position pos[t]; its K / V bases per layer.
+/// All null: one session, rows at *pos0 + t.
+struct RowSel {
+    const int32_t* pos = nullptr;    // device [T]
+    const int32_t* slot = nullptr;   // device [T]
+    __half* const* kc = nullptr;     // device [n_sess]: this layer's K base of each session
+    __half* const* vc = nullptr;
+};
+
+/// The attention's per-token preparation: q heads RMS-normed (q_norm) and roped; k heads normed (k_norm), roped and
+/// stored; v heads RMS-normed without a weight and stored.  NEOX rope over the whole head: pair (i, i + HD/2) turns by
+/// pos * theta_scale^i / ff[i] (ff null: 1; the global layers' rope_freqs holds 1 for 64 pairs and 1e30 beyond).
+/// K / V go to cell `pos % ncell` of the cache ([kvh][kv_stride][HD]), or, with stage_off >= 0 (a prompt chunk of a
+/// sliding layer), to row stage_off + t of the staging block.  grid (H + 2 HKV, T), block HD / 2.
+__global__ void k_attn_prep(const float* qr, const float* kr, const float* vr, int ldq, int ldk, int ldv, const float* qw,
+                            const float* kw, const float* ff, float theta_scale, float* q, __half* kc, __half* vc,
+                            int H, int HKV, int HD, const int32_t* pos0, int ncell, int kv_stride, int stage_off,
+                            float eps, RowSel rs, int q8) {
+    const int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x, half = HD / 2;
+    const int pos = rs.pos ? rs.pos[t] : *pos0 + t;
+    int kind, hh;
+    const float* src;
+    const float* w;
+    if (b < H) { kind = 0; hh = b; src = qr + (size_t) t * ldq + (size_t) hh * HD; w = qw; }
+    else if (b < H + HKV) { kind = 1; hh = b - H; src = kr + (size_t) t * ldk + (size_t) hh * HD; w = kw; }
+    else { kind = 2; hh = b - H - HKV; src = vr + (size_t) t * ldv + (size_t) hh * HD; w = nullptr; }
+    float a = src[i], c = src[i + half];
+    const float ss = block_sum(a * a + c * c);
+    const float r = rsqrtf(ss / (float) HD + eps);
+    a *= r;
+    c *= r;
+    if (w) { a *= w[i]; c *= w[i + half]; }
+    if (kind < 2) {
+        float theta = (float) pos * powf(theta_scale, (float) i);
+        if (ff) theta /= ff[i];
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        const float a2 = a * cs - c * sn, c2 = a * sn + c * cs;
+        a = a2;
+        c = c2;
+    }
+    if (kind == 0) {
+        float* qo = q + ((size_t) t * H + hh) * HD;
+        qo[i] = a;
+        qo[i + half] = c;
+        return;
+    }
+    __half* base = kind == 1 ? kc : vc;
+    if (rs.pos && stage_off < 0) base = kind == 1 ? rs.kc[rs.slot[t]] : rs.vc[rs.slot[t]];
+    const size_t row = stage_off >= 0 ? (size_t) (stage_off + t) : (size_t) (pos % ncell);
+    if (q8) {   // --kv int8: codes and a scale per 32 values (a warp's i are one block, its i + half another);
+                // staging rows: the same values, dequantized, as FP16
+        const float ma = warp_max(fabsf(a)), mc = warp_max(fabsf(c));
+        const float da = ma / 127.0f, ia = ma > 0.f ? 127.0f / ma : 0.f;
+        const float dc = mc / 127.0f, ic = mc > 0.f ? 127.0f / mc : 0.f;
+        if (stage_off >= 0) {
+            __half* o = base + ((size_t) hh * kv_stride + row) * HD;
+            o[i] = __float2half((float) __float2int_rn(a * ia) * da);
+            o[i + half] = __float2half((float) __float2int_rn(c * ic) * dc);
+            return;
+        }
+        const size_t ri = (size_t) hh * kv_stride + row;
+        int8_t* o8 = reinterpret_cast<int8_t*>(base) + ri * HD;
+        o8[i] = (int8_t) __float2int_rn(a * ia);
+        o8[i + half] = (int8_t) __float2int_rn(c * ic);
+        if ((i & 31) == 0) {
+            float* sc = q8_scale(base, (size_t) HKV * kv_stride, HD) + ri * (HD / 32);
+            sc[i / 32] = da;
+            sc[(i + half) / 32] = dc;
+        }
+        return;
+    }
+    __half* o = base + ((size_t) hh * kv_stride + row) * HD;
+    o[i] = __float2half(a);
+    o[i + half] = __float2half(c);
+}
+
+/// Decode attention, split-K: block (chunk, KV head, row) scores the chunk's cells for the G query heads of its KV
+/// head, softmaxes them within the chunk and writes the partial accumulators (merged by k_attn_merge).  The cells a row
+/// sees: [lo, pos] with lo = pos - win + 1 (win > 0, the sliding layers) or 0; chunk c covers lo + c C .. lo + (c+1) C.
+/// Chunks past the row's cells return at once (graph mode launches the whole grid).  block 256.
+template <int HD, int G, int C, bool Q8>
+__global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* kc, const __half* vc, int ncell, int H,
+                                                  int HKV, const int32_t* pos0, int win, int nchunk, float* pacc,
+                                                  float* pm, float* pl, RowSel rs) {
+    constexpr int DPT = HD / 256;
+    __shared__ float qs[G][HD];
+    __shared__ float sc[G][C];
+    __shared__ float mg[G], lg[G];
+    const int c = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
+    const int pos = rs.pos ? rs.pos[t] : *pos0 + t;
+    if (rs.pos) {
+        kc = rs.kc[rs.slot[t]];
+        vc = rs.vc[rs.slot[t]];
+    }
+    const int lo = win > 0 ? max(0, pos - win + 1) : 0;
+    const int ntot = pos - lo + 1;
+    if (c * C >= ntot) return;
+    const int c0 = lo + c * C, nc = min(C, ntot - c * C);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int k = tid; k < G * HD; k += 256) qs[k / HD][k % HD] = q[((size_t) t * H + (size_t) kvh * G + k / HD) * HD + k % HD];
+    __syncthreads();
+    const size_t rows = (size_t) HKV * ncell;
+    for (int j = warp; j < nc; j += 8) {
+        const int cell = (c0 + j) % ncell;
+        const size_t kri = (size_t) kvh * ncell + cell;
+        float a[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) a[g] = 0.f;
+        if constexpr (Q8) {
+            const char2* kr = reinterpret_cast<const char2*>(reinterpret_cast<const int8_t*>(kc) + kri * HD);
+            const float* ks = q8_scale(kc, rows, HD) + kri * (HD / 32);
+#pragma unroll
+            for (int i = lane; i < HD / 2; i += 32) {
+                const char2 kv = kr[i];
+                const float k0 = (float) kv.x * ks[i / 16], k1 = (float) kv.y * ks[i / 16];
+#pragma unroll
+                for (int g = 0; g < G; ++g) a[g] += qs[g][2 * i] * k0 + qs[g][2 * i + 1] * k1;
+            }
+        } else {
+            const __half2* kr = reinterpret_cast<const __half2*>(kc + kri * HD);
+#pragma unroll
+            for (int i = lane; i < HD / 2; i += 32) {
+                const float2 kv = __half22float2(kr[i]);
+#pragma unroll
+                for (int g = 0; g < G; ++g) a[g] += qs[g][2 * i] * kv.x + qs[g][2 * i + 1] * kv.y;
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float s = warp_sum(a[g]);
+            if (lane == 0) sc[g][j] = s;
+        }
+    }
+    __syncthreads();
+    if (warp < G) {
+        float m = -INFINITY;
+        for (int j = lane; j < nc; j += 32) m = fmaxf(m, sc[warp][j]);
+        m = warp_max(m);
+        float l = 0.f;
+        for (int j = lane; j < nc; j += 32) {
+            const float e = expf(sc[warp][j] - m);
+            sc[warp][j] = e;
+            l += e;
+        }
+        l = warp_sum(l);
+        if (lane == 0) { mg[warp] = m; lg[warp] = l; }
+    }
+    __syncthreads();
+    float acc[G][DPT];
+#pragma unroll
+    for (int g = 0; g < G; ++g)
+#pragma unroll
+        for (int k = 0; k < DPT; ++k) acc[g][k] = 0.f;
+    const int d0 = tid * DPT;
+    for (int j = 0; j < nc; ++j) {
+        const int cell = (c0 + j) % ncell;
+        float v[DPT];
+        if constexpr (Q8) {
+            const size_t vri = (size_t) kvh * ncell + cell;
+            const int8_t* vr8 = reinterpret_cast<const int8_t*>(vc) + vri * HD + d0;
+            const float vs = q8_scale(vc, rows, HD)[vri * (HD / 32) + d0 / 32];   // (d0 .. d0 + DPT - 1: one block)
+#pragma unroll
+            for (int k = 0; k < DPT; ++k) v[k] = (float) vr8[k] * vs;
+        } else if constexpr (DPT == 2) {
+            const __half* vr = vc + ((size_t) kvh * ncell + cell) * HD + d0;
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(vr));
+            v[0] = f.x;
+            v[1] = f.y;
+        } else {
+            v[0] = __half2float(vc[((size_t) kvh * ncell + cell) * HD + d0]);
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int k = 0; k < DPT; ++k) acc[g][k] += sc[g][j] * v[k];
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const size_t o = ((size_t) t * H + (size_t) kvh * G + g) * nchunk + c;
+#pragma unroll
+        for (int k = 0; k < DPT; ++k) pacc[o * HD + d0 + k] = acc[g][k];
+        if (tid == 0) { pm[o] = mg[g]; pl[o] = lg[g]; }
+    }
+}
+
+/// The chunks of k_attn_dec merged: grid (T H), block 256.
+__global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, int H, int HD, const int32_t* pos0,
+                             int win, int C, int nchunk, float* out, RowSel rs) {
+    const int row = blockIdx.x, t = row / H;
+    const int pos = rs.pos ? rs.pos[t] : *pos0 + t;
+    const int lo = win > 0 ? max(0, pos - win + 1) : 0;
+    const int nv = (pos - lo + 1 + C - 1) / C;
+    const size_t base = (size_t) row * nchunk;
+    float M = -INFINITY;
+    for (int c = 0; c < nv; ++c) M = fmaxf(M, pm[base + c]);
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        float num = 0.f, den = 0.f;
+        for (int c = 0; c < nv; ++c) {
+            const float w = expf(pm[base + c] - M);
+            num += w * pacc[(base + c) * HD + d];
+            den += w * pl[base + c];
+        }
+        out[(size_t) row * HD + d] = num / den;
+    }
+}
+
+/// Prompt attention's softmax with the causal and window masks: row (h, t) of S (ld floats, R key cells from key
+/// position kpos0) -> FP16 probabilities over the valid cells, 0 elsewhere.  grid (T, H), block 256.
+__global__ void k_softmax_mask(float* S, __half* S16, int ld, int T, int R, int qpos0, int kpos0, int win) {
+    const int t = blockIdx.x, h = blockIdx.y;
+    float* row = S + ((size_t) h * T + t) * ld;
+    __half* out = S16 ? S16 + ((size_t) h * T + t) * ld : nullptr;   // null: the FP32 probabilities in place
+    const int qpos = qpos0 + t;
+    const int jhi = min(R, qpos - kpos0 + 1);
+    const int jlo = win > 0 ? max(0, qpos - win + 1 - kpos0) : 0;
+    float mx = -INFINITY;
+    for (int j = jlo + (int) threadIdx.x; j < jhi; j += blockDim.x) mx = fmaxf(mx, row[j]);
+    {
+        __shared__ float sm[32];
+        mx = warp_max(mx);
+        __syncthreads();
+        if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = mx;
+        __syncthreads();
+        float r = (int) (threadIdx.x & 31) < (int) (blockDim.x >> 5) ? sm[threadIdx.x & 31] : -INFINITY;
+        mx = warp_max(r);
+    }
+    float sum = 0.f;
+    for (int j = jlo + (int) threadIdx.x; j < jhi; j += blockDim.x) sum += expf(row[j] - mx);
+    sum = block_sum(sum);
+    const float inv = 1.0f / sum;
+    for (int j = threadIdx.x; j < R; j += blockDim.x) {
+        const float pv = j >= jlo && j < jhi ? expf(row[j] - mx) * inv : 0.f;
+        if (out) out[j] = __float2half(pv);
+        else row[j] = pv;
+    }
+}
+/// Rows of HD from a K / V cache block (fp16, or --kv int8 codes + scales) -> FP16 or FP32 (a prompt's attention operands:
+/// rows [r0, r0 + n) of KV head kvh; the cache holds `rows` rows in all).  grid n, block HD / 2.
+__global__ void k_kv_rows(const void* src, int q8, size_t rows, size_t row0, int HD, __half* o16, float* o32) {
+    const size_t r = row0 + blockIdx.x;
+    const int i = threadIdx.x * 2;
+    float a, b;
+    if (q8) {
+        const int8_t* s8 = reinterpret_cast<const int8_t*>(src) + r * HD;
+        const float d = q8_scale(src, rows, HD)[r * (HD / 32) + i / 32];
+        a = (float) s8[i] * d;
+        b = (float) s8[i + 1] * d;
+    } else {
+        const float2 f = __half22float2(reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(src) + r * HD)[threadIdx.x]);
+        a = f.x;
+        b = f.y;
+    }
+    const size_t o = (size_t) blockIdx.x * HD + i;
+    if (o16) { o16[o] = __float2half(a); o16[o + 1] = __float2half(b); }
+    if (o32) { o32[o] = a; o32[o + 1] = b; }
+}
+
+/// Ring cells of positions [lo, lo + n) -> staging rows [0, n) (K and V), [kvh][R][HD] halves.  grid (n, HKV), block HD/2.
+__global__ void k_ring_gather(const __half* rk, const __half* rv, int W, int lo, __half* sk, __half* sv, int R, int HD,
+                              int q8) {
+    const int j = blockIdx.x, kvh = blockIdx.y;
+    const int cell = (lo + j) % W;
+    if (q8) {   // --kv int8: dequantized into the FP16 staging rows
+        const size_t rows = (size_t) gridDim.y * W, ri = (size_t) kvh * W + cell;
+        const int i = threadIdx.x * 2;
+        const int8_t* a8 = reinterpret_cast<const int8_t*>(rk) + ri * HD;
+        const int8_t* b8 = reinterpret_cast<const int8_t*>(rv) + ri * HD;
+        const float da = q8_scale(rk, rows, HD)[ri * (HD / 32) + i / 32], db = q8_scale(rv, rows, HD)[ri * (HD / 32) + i / 32];
+        __half* oa = sk + ((size_t) kvh * R + j) * HD;
+        __half* ob = sv + ((size_t) kvh * R + j) * HD;
+        oa[i] = __float2half((float) a8[i] * da); oa[i + 1] = __float2half((float) a8[i + 1] * da);
+        ob[i] = __float2half((float) b8[i] * db); ob[i + 1] = __float2half((float) b8[i + 1] * db);
+        return;
+    }
+    const __half2* a = reinterpret_cast<const __half2*>(rk + ((size_t) kvh * W + cell) * HD);
+    const __half2* b = reinterpret_cast<const __half2*>(rv + ((size_t) kvh * W + cell) * HD);
+    __half2* oa = reinterpret_cast<__half2*>(sk + ((size_t) kvh * R + j) * HD);
+    __half2* ob = reinterpret_cast<__half2*>(sv + ((size_t) kvh * R + j) * HD);
+    oa[threadIdx.x] = a[threadIdx.x];
+    ob[threadIdx.x] = b[threadIdx.x];
+}
+/// Staging rows [r0, r0 + n) (positions lo + row) -> their ring cells.  grid (n, HKV), block HD/2.
+__global__ void k_ring_scatter(const __half* sk, const __half* sv, int R, int r0, int lo, __half* rk, __half* rv, int W,
+                               int HD, int q8) {
+    const int j = r0 + (int) blockIdx.x, kvh = blockIdx.y;
+    const int cell = (lo + j) % W;
+    if (q8) {   // --kv int8: each row quantized as k_attn_prep stores it
+        const size_t rows = (size_t) gridDim.y * W, ri = (size_t) kvh * W + cell;
+        const int i = threadIdx.x * 2;
+        for (int kv = 0; kv < 2; ++kv) {
+            const __half* src = (kv == 0 ? sk : sv) + ((size_t) kvh * R + j) * HD;
+            __half* dst = kv == 0 ? rk : rv;
+            const float a = __half2float(src[i]), c = __half2float(src[i + 1]);
+            float amax = fmaxf(fabsf(a), fabsf(c));   // a 32-value block is 16 lanes
+            for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d = amax / 127.0f, id = amax > 0.f ? 127.0f / amax : 0.f;
+            int8_t* o8 = reinterpret_cast<int8_t*>(dst) + ri * HD;
+            o8[i] = (int8_t) __float2int_rn(a * id);
+            o8[i + 1] = (int8_t) __float2int_rn(c * id);
+            if ((threadIdx.x & 15) == 0) q8_scale(dst, rows, HD)[ri * (HD / 32) + i / 32] = d;
+        }
+        return;
+    }
+    reinterpret_cast<__half2*>(rk + ((size_t) kvh * W + cell) * HD)[threadIdx.x] =
+        reinterpret_cast<const __half2*>(sk + ((size_t) kvh * R + j) * HD)[threadIdx.x];
+    reinterpret_cast<__half2*>(rv + ((size_t) kvh * W + cell) * HD)[threadIdx.x] =
+        reinterpret_cast<const __half2*>(sv + ((size_t) kvh * R + j) * HD)[threadIdx.x];
+}
+
+/// After the attention output projection o: x = x + rms(o) * post (attn_out), then from attn_out the dense FFN's input
+/// h1 = rms(x) * ffn_norm, the experts' input h2 = rms(x) * pre2 and the router's input r = rms(x) * rmul * rscale.
+/// grid T, block 256.
+__global__ void k_post_attn(float* x, const float* o, const float* post, const float* ffn_norm, const float* pre2,
+                            const float* rscale, float rmul, float* h1, float* h2, float* r, int n, float eps) {
+    const size_t b = (size_t) blockIdx.x * n;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += o[b + i] * o[b + i];
+    s = block_sum(s);
+    const float r0 = rsqrtf(s / (float) n + eps);
+    float s2 = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = x[b + i] + o[b + i] * r0 * post[i];
+        x[b + i] = v;
+        s2 += v * v;
+    }
+    s2 = block_sum(s2);
+    const float rx = rsqrtf(s2 / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = x[b + i] * rx;
+        h1[b + i] = v * ffn_norm[i];
+        h2[b + i] = v * pre2[i];
+        r[b + i] = v * rmul * rscale[i];
+    }
+}
+
+/// The layer's end for one row: m = rms(mlp) * post1; e = sum_k w_k part_k (in pick order, FMA after the first
+/// product); moe = rms(e) * post2; x = (x + rms(m + moe) * postf) * out_scale; h = rms(x) * wn (the next norm).
+/// `prow`: the entries' rows in `parts` (the prompt's sorted order) or null (row t K + k).  grid T, block 256,
+/// dynamic shared memory 2 n floats.
+__global__ void k_layer_end(float* x, const float* mlp, const float* parts, const int32_t* prow, const float* wts, int K_,
+                            const float* post1, const float* post2, const float* postf, float out_scale, const float* wn,
+                            float* hout, int n, float eps) {
+    extern __shared__ float sm[];
+    float* sm_m = sm;
+    float* sm_e = sm + n;
+    __shared__ const float* pk[16];
+    const int t = blockIdx.x;
+    if ((int) threadIdx.x < K_) pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
+    __syncthreads();
+    const float* wr = wts + (size_t) t * K_;
+    const size_t b = (size_t) t * n;
+    float s1 = 0.f, s2 = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float m = mlp[b + i];
+        float e = wr[0] * pk[0][i];
+        for (int k = 1; k < K_; ++k) e = fmaf(wr[k], pk[k][i], e);
+        sm_m[i] = m;
+        sm_e[i] = e;
+        s1 += m * m;
+        s2 += e * e;
+    }
+    s1 = block_sum(s1);
+    s2 = block_sum(s2);
+    const float r1 = rsqrtf(s1 / (float) n + eps), r2 = rsqrtf(s2 / (float) n + eps);
+    float s3 = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float f = sm_m[i] * r1 * post1[i] + sm_e[i] * r2 * post2[i];
+        sm_m[i] = f;
+        s3 += f * f;
+    }
+    s3 = block_sum(s3);
+    const float r3 = rsqrtf(s3 / (float) n + eps);
+    float s4 = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = (x[b + i] + sm_m[i] * r3 * postf[i]) * out_scale;
+        x[b + i] = v;
+        s4 += v * v;
+    }
+    s4 = block_sum(s4);
+    const float r4 = rsqrtf(s4 / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) hout[b + i] = x[b + i] * r4 * wn[i];
+}
+
+/// y[t][o] = W[o] . x[t] for f32 W [n_out][n_in] (n_in % 128 == 0): warp per row, 8 rows a block, grid (ceil(n_out/8), T).
+__global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int o = blockIdx.x * 8 + warp;
+    if (o >= n_out) return;
+    const float4* wr = reinterpret_cast<const float4*>(W + (size_t) o * n_in);
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.y * n_in);
+    float acc = 0.f;
+    for (int i = lane; i < n_in / 4; i += 32) {
+        const float4 a = wr[i], b = xr[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
+}
+
+/// The router's picks for one row a warp: softmax over the E logits, the top K (ties: the lower id), their weights
+/// renormalised to sum 1 (the sum clamped at 2^-14, as ggml) and then times the expert's down scale.  E <= 256.
+/// grid ceil(T / 8), block 256.
+__global__ void k_topk(const float* lgt, int E, int K_, const float* dscale, int32_t* ids, float* wts, int T) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int t = blockIdx.x * 8 + warp;
+    if (t >= T) return;
+    const float* l = lgt + (size_t) t * E;
+    float p[8];
+    const int per = (E + 31) / 32;
+    float m = -INFINITY;
+    for (int k = 0; k < per; ++k) {
+        const int e = lane + 32 * k;
+        p[k] = e < E ? l[e] : -INFINITY;
+        m = fmaxf(m, p[k]);
+    }
+    m = warp_max(m);
+    float s = 0.f;
+    for (int k = 0; k < per; ++k) {
+        const int e = lane + 32 * k;
+        p[k] = e < E ? expf(p[k] - m) : 0.f;
+        s += p[k];
+    }
+    s = warp_sum(s);
+    const float inv = 1.0f / s;
+    for (int k = 0; k < per; ++k) p[k] = lane + 32 * k < E ? p[k] * inv : -1.f;
+    float sel[16];
+    int sid[16];
+    float wsum = 0.f;
+    for (int j = 0; j < K_; ++j) {
+        float bv = -2.f;
+        int bi = 0x7fffffff;
+        for (int k = 0; k < per; ++k)
+            if (p[k] > bv) { bv = p[k]; bi = lane + 32 * k; }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        sel[j] = bv;
+        sid[j] = bi;
+        wsum += bv;
+        if ((bi & 31) == lane) p[bi >> 5] = -1.f;
+    }
+    wsum = fmaxf(wsum, 6.103515625e-5f);
+    if (lane == 0)
+        for (int j = 0; j < K_; ++j) {
+            ids[(size_t) t * K_ + j] = sid[j];
+            wts[(size_t) t * K_ + j] = sel[j] / wsum * dscale[sid[j]];
+        }
+}
+
+/// Grouped Q4_0 rows times q8_1 activations: entry e (blockIdx.y) multiplies expert ids[e]'s matrix (exp_bytes apart
+/// from W; n_out rows of n_in) with activation row e / x_div of xq, into y[e][n_out].  LPR lanes per row, 8 warps a
+/// block.  grid (ceil(n_out / (8 * 32 / LPR)), n_ent), block 256.
+template <int LPR>
+__global__ void __launch_bounds__(256) k_q4_ids(const uint8_t* __restrict__ W, size_t exp_bytes, int n_in, int n_out,
+                                                const int32_t* __restrict__ ids, int x_div, const uint8_t* __restrict__ xq,
+                                                float* __restrict__ y) {
+    constexpr int RPW = 32 / LPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int e = blockIdx.y;
+    const int row = (blockIdx.x * 8 + warp) * RPW + lane / LPR;
+    const int sub = lane % LPR;
+    const int nb = n_in / 32;
+    float acc = 0.f;
+    if (row < n_out) {
+        const Q40* w = reinterpret_cast<const Q40*>(W + (size_t) ids[e] * exp_bytes) + (size_t) row * nb;
+        const Q81* x = reinterpret_cast<const Q81*>(xq) + (size_t) (e / x_div) * nb;
+        for (int it = sub; it < 2 * nb; it += LPR) acc += dot_q4_q81(w + (it >> 1), x + (it >> 1), (it & 1) * 2);
+    }
+#pragma unroll
+    for (int o = LPR / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (sub == 0 && row < n_out) y[(size_t) e * n_out + row] = acc;
+}
+
+/// gelu(g) * u quantized to q8_1 blocks (llama.cpp's quantize_q8_1: d = amax / 127, the block's sum of the values),
+/// rows of n (ld floats apart for g and u).  One warp per 32-value block; grid ceil(rows n / 32 / 8), block 256.
+__global__ void k_geglu_q8(const float* g, const float* u, int ld, int n, int rows, uint8_t* out) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int nbk = n / 32;
+    const int gb = blockIdx.x * 8 + warp;
+    if (gb >= rows * nbk) return;
+    const int r = gb / nbk, bk = gb % nbk;
+    const size_t i = (size_t) r * ld + (size_t) bk * 32 + lane;
+    const float a = gelu_t(g[i]) * u[i];
+    const float amax = warp_max(fabsf(a));
+    const float sum = warp_sum(a);
+    const float d = amax / 127.0f;
+    const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(a / d);
+    Q81* blk = reinterpret_cast<Q81*>(out) + (size_t) r * nbk + bk;
+    blk->qs[lane] = qv;
+    if (lane == 0) blk->ds = __halves2half2(__float2half(d), __float2half(sum));
+}
+/// gelu(g) * u as FP16 rows of n (the prompt's down-projection input).
+__global__ void k_geglu_f16(const float* g, const float* u, int ld, int n, int64_t rows, __half* out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n) return;
+    const int64_t r = i / n, j = i % n;
+    out[i] = __float2half(gelu_t(g[r * ld + j]) * u[r * ld + j]);
+}
+/// gelu(g) * u written over g (rows of n, ld apart): the FP32 prompt path's down-projection input.
+__global__ void k_geglu_inplace(float* g, const float* u, int ld, int n, int64_t rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n) return;
+    const int64_t r = i / n, j = i % n;
+    g[r * ld + j] = gelu_t(g[r * ld + j]) * u[r * ld + j];
+}
+__global__ void k_gather_f32(const float* src, const int32_t* tok, int n, float* out) {
+    const int r = blockIdx.x;
+    const float* s = src + (size_t) tok[r] * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) r * n + i] = s[i];
+}
+__global__ void k_to_f16(const float* x, __half* y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half(x[i]);
+}
+/// The prompt's expert inputs sorted by expert: out[r] = fp16(src[tok[r]]), rows of n.  grid (rows), block 256.
+__global__ void k_gather_f16(const float* src, const int32_t* tok, int n, __half* out) {
+    const int r = blockIdx.x;
+    const float* s = src + (size_t) tok[r] * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) r * n + i] = __float2half(s[i]);
+}
+__global__ void k_count(const int32_t* ids, int n, int32_t* cnt) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e < n) atomicAdd(&cnt[ids[e]], 1);
+}
+__global__ void k_scatter(const int32_t* ids, int n, int K_, int32_t* cur, int32_t* src_tok, int32_t* ent_of) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    const int r = atomicAdd(&cur[ids[e]], 1);
+    src_tok[r] = e / K_;
+    ent_of[r] = e;
+}
+/// One expert's down rows into the MoE sum: moe[tok[r]] += w[ent[r]] * rows[r] (an expert holds a token once, and the
+/// experts run one after another: no two writers of a row at a time).  grid (n rows), block 256.
+__global__ void k_acc_rows(float* moe, const float* rows, const int32_t* tok, const int32_t* ent, const float* w, int n) {
+    const int r = blockIdx.x;
+    const float wr = w[ent[r]];
+    float* dst = moe + (size_t) tok[r] * n;
+    const float* src = rows + (size_t) r * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = fmaf(wr, src[i], dst[i]);
+}
+__global__ void k_fill(float* x, float v, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = v;
+}
+/// logits = cap tanh(logits / cap), rows of n (ggml: scale 1/cap, tanh, scale cap).
+__global__ void k_softcap(float* l, int64_t n, float cap) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) l[i] = tanhf(l[i] * (1.0f / cap)) * cap;
+}
+/// The greedy pick of each logits row (lowest id on ties): stage 1 (grid (kArgBlocks, rows)) and stage 2 (grid (1, rows)).
+__global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t* pi, bool stage2) {
+    __shared__ float bv[256];
+    __shared__ int bi[256];
+    x += (size_t) blockIdx.y * (stage2 ? 0 : n);
+    pv += (size_t) blockIdx.y * kArgBlocks;
+    pi += (size_t) blockIdx.y * kArgBlocks;
+    out += blockIdx.y;
+    float v = -INFINITY;
+    int id = 0x7fffffff;
+    if (stage2) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            if (pv[i] > v || (pv[i] == v && pi[i] < id)) { v = pv[i]; id = pi[i]; }
+    } else {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+            if (x[i] > v) { v = x[i]; id = i; }
+    }
+    bv[threadIdx.x] = v;
+    bi[threadIdx.x] = id;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) {
+            const float ov = bv[threadIdx.x + s];
+            const int oi = bi[threadIdx.x + s];
+            if (ov > bv[threadIdx.x] || (ov == bv[threadIdx.x] && oi < bi[threadIdx.x])) {
+                bv[threadIdx.x] = ov;
+                bi[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        if (stage2) *out = bi[0];
+        else { pv[blockIdx.x] = bv[0]; pi[blockIdx.x] = bi[0]; }
+    }
+}
+
+unsigned grid1(int64_t n, int b = 256) { return (unsigned) ((n + b - 1) / b); }
+
+// ------------------------------------------------------------------------------------------------ the model
+struct Mat {
+    const uint8_t* d = nullptr;   // device, GGUF blocks
+    int type = -1;
+    int n_in = 0, n_out = 0;
+    uint64_t bytes = 0;
+};
+
+struct Layer {
+    bool global = false, has_v = false;
+    int hd = 0, hkv = 0;
+    float base = 0.f, theta_scale = 0.f;
+    const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr;
+    const float *ffn_norm = nullptr, *post1 = nullptr, *pre2 = nullptr, *post2 = nullptr, *postf = nullptr;
+    const float *router = nullptr, *rscale = nullptr, *dscale = nullptr;
+    float out_scale = 1.f;
+    Mat wq, wk, wv, wo, gate, up, down;
+    const uint8_t* gu = nullptr;    // [E][2 FFE rows][N / 32 blocks] Q4_0: rows [0, FFE) gate, [FFE, 2 FFE) up
+    const uint8_t* dn = nullptr;    // [E][N rows][FFE / 32 blocks] Q4_0
+    size_t gu_bytes = 0, dn_bytes = 0;   // per expert
+};
+
+struct Model {
+    int n_layer = 0, N = 0, H = 0, FF = 0, FFE = 0, E = 0, Kx = 0, vocab = 0, swa = 0;
+    int hd_g = 0, hd_s = 0, hkv_g = 0, hkv_s = 0, n_global = 0;
+    int64_t ctx_train = 0;
+    float eps = 1e-6f, softcap = 0.f, base_g = 1e6f, base_s = 1e4f;
+    std::vector<Layer> layers;
+    const float* out_norm = nullptr;
+    const float* rope_freqs = nullptr;
+    const uint8_t* embd = nullptr;   // token_embd: the embeddings and the output head
+    int embd_type = -1;
+    size_t embd_row = 0;
+    uint64_t dev_bytes = 0;          // weights on the device
+    size_t n_tensors = 0;
+    std::shared_ptr<strata::GgufModel> file;
+};
+
+float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
+    float* d = nullptr;
+    CK(cudaMalloc(&d, t.elements() * 4));
+    CK(cudaMemcpy(d, src, t.elements() * 4, cudaMemcpyHostToDevice));
+    return d;
+}
+
+/// Maps every tensor of the file (names, shapes, types checked against the header) and, with `upload`, copies them to
+/// the device.  "" or the error.
+std::string map_model(const std::string& path, Model& m, bool upload) {
+    m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+    const strata::GgufModel& gm = *m.file;
+    const strata::GgufFile& meta = gm.meta();
+    const strata::MetaValue* arch = meta.get("general.architecture");
+    if (!arch || strata::model_family_from_arch(arch->s) != strata::ModelFamily::Gemma4)
+        return "strata-gemma4 runs Gemma 4 (general.architecture gemma4) files only";
+    const std::string p = "gemma4.";
+    auto num = [&](const std::string& k, double& v) -> bool {
+        const strata::MetaValue* x = meta.get(p + k);
+        if (!x || !x->is_num()) return false;
+        v = x->num();
+        return true;
+    };
+    double v = 0;
+    std::string miss;
+    auto need = [&](const char* k) -> double {
+        if (!num(k, v)) { miss += std::string(miss.empty() ? "" : ", ") + p + k; return 0; }
+        return v;
+    };
+    m.n_layer = (int) need("block_count");
+    m.N = (int) need("embedding_length");
+    m.FF = (int) need("feed_forward_length");
+    m.FFE = (int) need("expert_feed_forward_length");
+    m.E = (int) need("expert_count");
+    m.Kx = (int) need("expert_used_count");
+    m.H = (int) need("attention.head_count");
+    m.hd_g = (int) need("attention.key_length");
+    m.hd_s = (int) need("attention.key_length_swa");
+    m.swa = (int) need("attention.sliding_window");
+    m.eps = (float) need("attention.layer_norm_rms_epsilon");
+    m.base_g = (float) need("rope.freq_base");
+    m.base_s = (float) need("rope.freq_base_swa");
+    m.ctx_train = (int64_t) need("context_length");
+    if (num("final_logit_softcapping", v)) m.softcap = (float) v;
+    if (!miss.empty()) return "missing " + miss;
+    if (num("attention.value_length", v) && (int) v != m.hd_g) return "value_length != key_length";
+    if (num("attention.value_length_swa", v) && (int) v != m.hd_s) return "value_length_swa != key_length_swa";
+    if (num("attention.shared_kv_layers", v) && v != 0) return "shared KV layers are not supported";
+    if (num("embedding_length_per_layer_input", v) && v != 0) return "per-layer embeddings are not supported";
+    const strata::MetaValue* pat = meta.get(p + "attention.sliding_window_pattern");
+    const strata::MetaValue* hkv = meta.get(p + "attention.head_count_kv");
+    if (!pat || pat->items.size() != (size_t) m.n_layer) return "missing gemma4.attention.sliding_window_pattern";
+    if (!hkv || hkv->items.size() != (size_t) m.n_layer) return "gemma4.attention.head_count_kv must be per layer";
+    // the shapes the kernels take
+    if (m.N % 256 != 0 || m.FF % 32 != 0 || m.FFE % 32 != 0 || m.E > 256 || m.Kx > 16 || m.hd_g != 512 ||
+        m.hd_s != 256 || m.H % 8 != 0)
+        return "a geometry this engine's kernels do not take (n_embd % 256, head dims 512 / 256, <= 256 experts, top-k <= 16)";
+    m.layers.resize((size_t) m.n_layer);
+    size_t checked = 0;
+    auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
+        const strata::TensorInfo* t = gm.find(name, &s);
+        if (t) ++checked;
+        return t;
+    };
+    std::string err;
+    auto shape_is = [&](const strata::TensorInfo* t, std::initializer_list<uint64_t> sh) {
+        if (t->shape.size() != sh.size()) return false;
+        size_t i = 0;
+        for (uint64_t d : sh)
+            if (t->shape[i++] != d) return false;
+        return true;
+    };
+    auto f32 = [&](const std::string& name, std::initializer_list<uint64_t> sh) -> const float* {
+        size_t s = 0;
+        const strata::TensorInfo* t = find(name, s);
+        if (!t) { if (err.empty()) err = "missing " + name; return nullptr; }
+        if (t->type != 0 || !shape_is(t, sh)) { if (err.empty()) err = name + ": expected F32 of the header's shape"; return nullptr; }
+        m.dev_bytes += t->elements() * 4;
+        return upload ? upload_f32(*t, gm.shard(s).tensor_data(*t)) : nullptr;
+    };
+    auto blocks = [&](const std::string& name, std::initializer_list<uint64_t> sh, int want_type, uint64_t& nb) -> const uint8_t* {
+        size_t s = 0;
+        const strata::TensorInfo* t = find(name, s);
+        if (!t) { if (err.empty()) err = "missing " + name; return nullptr; }
+        if ((int) t->type != want_type || !shape_is(t, sh)) {
+            if (err.empty()) err = name + " is " + t->type_name() + ", which this engine does not take here";
+            return nullptr;
+        }
+        nb = strata::tensor_payload_bytes(*t);
+        m.dev_bytes += nb;
+        if (!upload) return nullptr;
+        uint8_t* d = nullptr;
+        CK(cudaMalloc(&d, nb));
+        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        return d;
+    };
+    auto mat = [&](const std::string& name, int n_in, int n_out) -> Mat {
+        Mat w;
+        w.type = 2;
+        w.n_in = n_in;
+        w.n_out = n_out;
+        w.d = blocks(name, {(uint64_t) n_in, (uint64_t) n_out}, 2, w.bytes);
+        return w;
+    };
+    auto L = [](int l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
+    const uint64_t N = (uint64_t) m.N;
+    for (int l = 0; l < m.n_layer && err.empty(); ++l) {
+        Layer& y = m.layers[(size_t) l];
+        y.global = pat->items[(size_t) l].u == 0;   // sliding_window_pattern: true = sliding
+        y.hd = y.global ? m.hd_g : m.hd_s;
+        y.hkv = (int) hkv->items[(size_t) l].u;
+        if (y.hkv <= 0 || m.H % y.hkv != 0 || (m.H / y.hkv) > 8) { err = L(l, "head_count_kv") + " does not divide the 16 query heads"; break; }
+        y.base = y.global ? m.base_g : m.base_s;
+        y.theta_scale = powf(y.base, -2.0f / (float) y.hd);
+        if (y.global) { m.hkv_g = y.hkv; ++m.n_global; } else m.hkv_s = y.hkv;
+        const uint64_t nq = (uint64_t) m.H * y.hd, nk = (uint64_t) y.hkv * y.hd;
+        y.attn_norm = f32(L(l, "attn_norm.weight"), {N});
+        y.wq = mat(L(l, "attn_q.weight"), m.N, (int) nq);
+        y.wk = mat(L(l, "attn_k.weight"), m.N, (int) nk);
+        {
+            size_t s = 0;
+            y.has_v = gm.find(L(l, "attn_v.weight"), &s) != nullptr;   // the global layers have none: V = K
+            if (y.has_v) y.wv = mat(L(l, "attn_v.weight"), m.N, (int) nk);
+        }
+        y.q_norm = f32(L(l, "attn_q_norm.weight"), {(uint64_t) y.hd});
+        y.k_norm = f32(L(l, "attn_k_norm.weight"), {(uint64_t) y.hd});
+        y.wo = mat(L(l, "attn_output.weight"), (int) nq, m.N);
+        y.post_attn = f32(L(l, "post_attention_norm.weight"), {N});
+        y.ffn_norm = f32(L(l, "ffn_norm.weight"), {N});
+        y.gate = mat(L(l, "ffn_gate.weight"), m.N, m.FF);
+        y.up = mat(L(l, "ffn_up.weight"), m.N, m.FF);
+        y.down = mat(L(l, "ffn_down.weight"), m.FF, m.N);
+        y.post1 = f32(L(l, "post_ffw_norm_1.weight"), {N});
+        y.pre2 = f32(L(l, "pre_ffw_norm_2.weight"), {N});
+        y.post2 = f32(L(l, "post_ffw_norm_2.weight"), {N});
+        y.postf = f32(L(l, "post_ffw_norm.weight"), {N});
+        y.router = f32(L(l, "ffn_gate_inp.weight"), {N, (uint64_t) m.E});
+        y.rscale = f32(L(l, "ffn_gate_inp.scale"), {N});
+        y.dscale = f32(L(l, "ffn_down_exps.scale"), {(uint64_t) m.E});
+        uint64_t nb = 0;
+        y.gu = blocks(L(l, "ffn_gate_up_exps.weight"), {N, (uint64_t) (2 * m.FFE), (uint64_t) m.E}, 2, nb);
+        y.gu_bytes = (size_t) (nb / (uint64_t) m.E);
+        y.dn = blocks(L(l, "ffn_down_exps.weight"), {(uint64_t) m.FFE, N, (uint64_t) m.E}, 2, nb);
+        y.dn_bytes = (size_t) (nb / (uint64_t) m.E);
+        {
+            size_t s = 0;
+            const strata::TensorInfo* t = find(L(l, "layer_output_scale.weight"), s);
+            if (!t || t->type != 0 || t->elements() != 1) { if (err.empty()) err = "missing " + L(l, "layer_output_scale.weight"); break; }
+            std::memcpy(&y.out_scale, gm.shard(s).tensor_data(*t), 4);
+            m.dev_bytes += 4;
+        }
+    }
+    if (!err.empty()) return err;
+    if (m.hkv_s == 0 || m.n_global == 0) return "expected both sliding and global layers";
+    m.out_norm = f32("output_norm.weight", {N});
+    m.rope_freqs = f32("rope_freqs.weight", {(uint64_t) (m.hd_g / 2)});
+    {
+        size_t s = 0;
+        const strata::TensorInfo* t = gm.find("output.weight", &s);
+        if (t) return "a separate output.weight: this engine takes the tied head (token_embd) only";
+        t = find("token_embd.weight", s);
+        if (!t) return "missing token_embd.weight";
+        if (t->shape.size() != 2 || t->shape[0] != N) return "token_embd.weight: unexpected shape";
+        m.embd_type = (int) t->type;
+        if (!K::embed_type_supported(m.embd_type) || !K::native_mmvq_supported(m.embd_type))
+            return std::string("token_embd.weight is ") + t->type_name() + ", which the embedding / head kernels do not take";
+        m.vocab = (int) t->shape[1];
+        m.embd_row = K::iq_row_bytes(m.embd_type, (int64_t) N);
+        if (m.embd_type == 14) m.embd_row = (size_t) (N / 256) * 210;
+        else if (m.embd_type == 8) m.embd_row = (size_t) (N / 32) * 34;
+        const uint64_t nb = strata::tensor_payload_bytes(*t);
+        m.dev_bytes += nb;
+        if (upload) {
+            uint8_t* d = nullptr;
+            CK(cudaMalloc(&d, nb));
+            CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+            m.embd = d;
+        }
+    }
+    if (!err.empty()) return err;
+    m.n_tensors = checked;
+    size_t total = 0;
+    for (size_t s = 0; s < gm.size(); ++s) total += gm.shard(s).tensors().size();
+    if (checked != total)
+        return "the file has " + std::to_string(total) + " tensors, " + std::to_string(checked) + " of them mapped";
+    return {};
+}
+
+// ------------------------------------------------------------------------------------------------ memory plan
+struct Plan {
+    uint64_t weights = 0, kv_global = 0, kv_ring = 0, buffers = 0;
+};
+/// Bytes of one session's K / V: the global layers for ctx cells, the sliding layers' rings.
+void kv_bytes(const Model& m, int ctx, uint64_t& g, uint64_t& r, bool q8 = false) {
+    g = r = 0;
+    for (const Layer& L : m.layers) {
+        // K and V per cell: fp16, or --kv int8 (codes and one float scale per KV head)
+        const uint64_t per = q8 ? (uint64_t) L.hkv * (L.hd + L.hd / 8) * 2 : (uint64_t) L.hkv * L.hd * 2 * 2;
+        if (L.global) g += per * (uint64_t) ctx;
+        else r += per * (uint64_t) (m.swa + kRingExtra);
+    }
+}
+
+}  // namespace
+
+namespace {
+
+// ------------------------------------------------------------------------------------------------ the engine
+template <class T> T* dalloc(size_t n) {
+    T* p = nullptr;
+    CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+    CK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+    return p;
+}
+
+bool is_eos(int t) { return t == 1 || t == 106 || t == 50; }   // <eos>, <turn|>, <|tool_response> (llama.cpp's gemma4 EOG set)
+
+struct Engine {
+    const Model* m = nullptr;
+    cudaStream_t st = nullptr;
+    cublasHandle_t blas = nullptr;
+    strata::prefill::Gemm gemm;
+    int ctx = 32768, tmax = 512, W = 0;
+    bool use_graph = true;
+    int kvq = 0;              // --kv int8: the K / V caches as int8 codes with a scale per row (opt-in; fp16 default)
+    bool slice_keys = !(std::getenv("STRATA_G4_SLICE_KEYS") && std::getenv("STRATA_G4_SLICE_KEYS")[0] == '0');
+    int att_f32 = 0;          // STRATA_G4_ATT_F32 (tests), bits: 1 the prompt attention's P V in FP32, 2 its Q K^T in FP32
+    uint64_t buf_bytes = 0;   // the engine's own buffers (the plan's "buffers" line)
+
+    // ---- sessions (conversation states): one for --tokens / a single-request server, --batch N keeps N
+    struct Ckpt {
+        int64_t pos = -1;      // the ring holds positions [pos - W, pos): a request can resume at pos
+        uint64_t used = 0;
+    };
+    struct Sess {
+        std::vector<__half*> kc, vc;   // per layer: global [hkv][ctx][hd], sliding [hkv][W][hd]
+        __half* ring = nullptr;        // every sliding layer's K and V in one block (checkpoints copy it whole)
+        size_t ring_bytes = 0;
+        std::vector<int32_t> live;     // the tokens the state holds
+        int64_t pos = 0;
+        uint64_t used = 0;
+        bool active = false;
+        cudaGraphExec_t g1 = nullptr;
+        std::vector<Ckpt> ck;
+        std::vector<void*> ck_host;    // pinned copies of the ring, one per checkpoint slot
+    };
+    std::vector<Sess> sess;
+    int n_sess = 1, cur = 0, ckpt_slots = 2;
+    uint64_t use_clock = 0;
+    int64_t pos = 0;
+
+    // ---- buffers (T = tmax rows)
+    int32_t *tok = nullptr, *pos0 = nullptr, *hpin = nullptr;
+    float *x = nullptr, *h = nullptr, *o = nullptr, *h1 = nullptr, *h2 = nullptr, *rin = nullptr, *mlp = nullptr;
+    float *qr = nullptr, *kr = nullptr, *vr = nullptr, *q = nullptr, *att = nullptr, *gb = nullptr, *ub = nullptr;
+    float *lr = nullptr, *wts = nullptr, *gu = nullptr, *parts = nullptr, *hfin = nullptr, *logits = nullptr;
+    // the prompt's experts, one at a time: its rows' inputs (FP16), gate/up, GELU product (FP16) and down rows, and the sum
+    __half *ex16 = nullptr, *ea16 = nullptr;
+    float *egu = nullptr, *edn = nullptr, *moe = nullptr, *ones = nullptr;
+    int32_t *ids = nullptr, *pick = nullptr, *cnt = nullptr, *cur_d = nullptr, *src_tok = nullptr, *ent_of = nullptr;
+    int32_t* h_cnt = nullptr;   // pinned
+    uint8_t *xq = nullptr, *aq = nullptr;
+    __half *x16 = nullptr, *xs16 = nullptr, *a16 = nullptr, *q16 = nullptr, *k16 = nullptr, *v16 = nullptr, *p16 = nullptr;
+    float *att_s = nullptr, *pacc = nullptr, *pm = nullptr, *pl = nullptr, *amv = nullptr;
+    int32_t* ami = nullptr;
+    size_t att_floats = 0;                        // the prompt attention's score budget (one KV head's G query heads)
+    __half *gk16 = nullptr, *gv16 = nullptr;      // --kv int8: one global KV head's K / V as FP16 (the prompt GEMMs)
+    float *gkf = nullptr, *gvf = nullptr;         // STRATA_G4_ATT_F32: one KV head's K / V as FP32
+    int nchunk_g = 0, nchunk_s = 0;
+    int stage_rows = 0;   // the sliding layers' prompt staging: window - 1 + tmax rows
+
+    // rows mode (batch windows)
+    bool rows_mode = false;
+    int32_t *d_rpos = nullptr, *d_rslot = nullptr;
+    __half** d_kc_tab = nullptr;   // [layer][n_sess]
+    __half** d_vc_tab = nullptr;
+
+    void init(const Model& model, int ctx_, int tmax_, int n_sessions) {
+        m = &model;
+        ctx = ctx_;
+        tmax = std::max(tmax_, kGemmT + 1);
+        n_sess = std::max(1, n_sessions);
+        W = m->swa + kRingExtra;
+        const size_t T = (size_t) tmax, N = (size_t) m->N, Kx = (size_t) m->Kx;
+        const size_t NQ = (size_t) m->H * m->hd_g;
+        const size_t NK = (size_t) std::max(m->hkv_s * m->hd_s, m->hkv_g * m->hd_g);
+        size_t fr0 = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr0, &tot));
+        CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        CB(cublasCreate(&blas));
+        CB(cublasSetStream(blas, st));
+        tok = dalloc<int32_t>(T);
+        pos0 = dalloc<int32_t>(1);
+        CK(cudaMallocHost(&hpin, 1024 * 4));   // [0, 64): small values (process, greedy, step_rows); [512, 768): expert offsets
+        CK(cudaMallocHost(&h_cnt, 256 * 4));
+        x = dalloc<float>(T * N); h = dalloc<float>(T * N); o = dalloc<float>(T * N); h1 = dalloc<float>(T * N);
+        h2 = dalloc<float>(T * N);
+        // one buffer for the attention output's projection, the router's input and the dense FFN's output (each dead
+        // before the next is written: the router runs before the dense FFN), and the final norm writes where h is
+        rin = o;
+        mlp = o;
+        hfin = h;
+        qr = dalloc<float>(T * NQ); kr = dalloc<float>(T * NK); vr = dalloc<float>(T * NK);
+        q = qr;   // k_attn_prep writes each q head where it read it
+        att = dalloc<float>(T * NQ);
+        gb = dalloc<float>(T * m->FF); ub = dalloc<float>(T * m->FF);
+        lr = dalloc<float>(T * m->E); wts = dalloc<float>(T * Kx); ids = dalloc<int32_t>(T * Kx);
+
+        cnt = dalloc<int32_t>(256); cur_d = dalloc<int32_t>(256);
+        src_tok = dalloc<int32_t>(T * Kx); ent_of = dalloc<int32_t>(T * Kx);
+        logits = dalloc<float>((size_t) kGemmT * m->vocab); pick = dalloc<int32_t>(kGemmT);
+        amv = dalloc<float>((size_t) kGemmT * kArgBlocks); ami = dalloc<int32_t>((size_t) kGemmT * kArgBlocks);
+        const int max_in = (int) std::max<size_t>({NQ, (size_t) m->FF, N});
+        xq = dalloc<uint8_t>(K::native_q8_1_bytes(max_in, 1) * kGemmT);
+        aq = dalloc<uint8_t>(K::native_q8_1_bytes(m->FFE, 1) * kGemmT * Kx);
+        x16 = dalloc<__half>(T * (size_t) max_in);
+
+        q16 = dalloc<__half>(T * NQ);
+        stage_rows = m->swa - 1 + tmax;
+        k16 = dalloc<__half>((size_t) m->hkv_s * stage_rows * m->hd_s);
+        v16 = dalloc<__half>((size_t) m->hkv_s * stage_rows * m->hd_s);
+        nchunk_g = (ctx + kChunkG - 1) / kChunkG;
+        nchunk_s = (m->swa + kChunkS - 1) / kChunkS;
+        {
+            // one region for two phases of a layer that never overlap: the attention (a prompt chunk's scores and FP16
+            // probabilities, or a decode batch's split-K partials) and then the experts (a prompt chunk's gate/up and
+            // down rows and their FP16 inputs, or a decode batch's)
+            auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+            const size_t FFE = (size_t) m->FFE;
+            const size_t prow = (size_t) kGemmT * m->H * std::max(nchunk_g, nchunk_s);
+            const size_t dec_b = al(prow * m->hd_g * 4) + 2 * al(prow * 4);
+            const int G = m->H / m->hkv_g;
+            // the prompt attention's scores (fp32) and probabilities (fp16) for one KV head's query heads at a time:
+            // 16 M values (96 MB), at least one query row of the whole context
+            att_floats = std::max<size_t>((size_t) G * ((ctx + 7) / 8 * 8), (size_t) 16 << 20);
+            if (const char* v = std::getenv("STRATA_G4_ATT_MB")) att_floats = std::max<size_t>((size_t) G * ((ctx + 7) / 8 * 8), (size_t) std::atoi(v) * 1048576 / 6);
+            const size_t att_b = al(att_floats * 4) + al(att_floats * 2);
+            uint8_t* arena = dalloc<uint8_t>(std::max(dec_b, att_b));
+            att_s = reinterpret_cast<float*>(arena);
+            p16 = reinterpret_cast<__half*>(arena + al(att_floats * 4));
+            pacc = reinterpret_cast<float*>(arena);
+            pm = reinterpret_cast<float*>(arena + al(prow * m->hd_g * 4));
+            pl = reinterpret_cast<float*>(arena + al(prow * m->hd_g * 4) + al(prow * 4));
+            // a decode batch's experts (kGemmT tokens x top-k entries)
+            gu = dalloc<float>((size_t) kGemmT * Kx * 2 * FFE);
+            parts = dalloc<float>((size_t) kGemmT * Kx * N);
+            // a prompt chunk's experts, one at a time (an expert takes at most one row per token)
+            ex16 = dalloc<__half>(T * N);
+            egu = dalloc<float>(T * 2 * FFE);
+            ea16 = dalloc<__half>(T * FFE);
+            edn = dalloc<float>(T * N);
+            moe = dalloc<float>(T * N);
+            ones = dalloc<float>(T);
+            k_fill<<<grid1((int64_t) T), 256>>>(ones, 1.0f, (int) T);
+            CK(cudaDeviceSynchronize());
+        }
+        if (sgemm) wf32 = dalloc<float>(kWf32);
+        if (kvq) {
+            gk16 = dalloc<__half>((size_t) ctx * m->hd_g);
+            gv16 = dalloc<__half>((size_t) ctx * m->hd_g);
+        }
+        if (att_f32 & 2) gkf = dalloc<float>((size_t) std::max(ctx, stage_rows) * m->hd_g);
+        if (att_f32 & 1) gvf = dalloc<float>((size_t) std::max(ctx, stage_rows) * m->hd_g);
+        d_rpos = dalloc<int32_t>(kGemmT);
+        d_rslot = dalloc<int32_t>(kGemmT);
+        // the prompt GEMMs' dequant scratch: the largest dense matrix (attn_q / attn_output of a global layer)
+        std::string gerr;
+        const int64_t big = (int64_t) NQ * N;
+        if (!gemm.init(st, big, gerr)) {
+            std::fprintf(stderr, "strata-gemma4: %s\n", gerr.c_str());
+            std::exit(1);
+        }
+        // sessions
+        sess.resize((size_t) n_sess);
+        std::vector<__half*> ktab((size_t) m->n_layer * n_sess), vtab((size_t) m->n_layer * n_sess);
+        for (int s = 0; s < n_sess; ++s) {
+            Sess& ss = sess[(size_t) s];
+            ss.kc.assign((size_t) m->n_layer, nullptr);
+            ss.vc.assign((size_t) m->n_layer, nullptr);
+            // bytes of one layer's K (or V) block for n cells: fp16, or int8 codes then one float scale per row
+            auto blk = [&](const Layer& L, size_t n) {
+                const size_t rows = (size_t) L.hkv * n;
+                return kvq ? (rows * L.hd + rows * (L.hd / 32) * 4 + 255) / 256 * 256 : rows * L.hd * 2;
+            };
+            size_t ring = 0;
+            for (const Layer& L : m->layers)
+                if (!L.global) ring += 2 * blk(L, (size_t) W);
+            uint8_t* rb = dalloc<uint8_t>(ring);
+            ss.ring = reinterpret_cast<__half*>(rb);
+            ss.ring_bytes = ring;
+            size_t off = 0;
+            for (int l = 0; l < m->n_layer; ++l) {
+                const Layer& L = m->layers[(size_t) l];
+                if (L.global) {
+                    ss.kc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
+                    ss.vc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
+                } else {
+                    ss.kc[(size_t) l] = reinterpret_cast<__half*>(rb + off);
+                    off += blk(L, (size_t) W);
+                    ss.vc[(size_t) l] = reinterpret_cast<__half*>(rb + off);
+                    off += blk(L, (size_t) W);
+                }
+                ktab[(size_t) l * n_sess + s] = ss.kc[(size_t) l];
+                vtab[(size_t) l * n_sess + s] = ss.vc[(size_t) l];
+            }
+        }
+        d_kc_tab = dalloc<__half*>(ktab.size());
+        d_vc_tab = dalloc<__half*>(vtab.size());
+        CK(cudaMemcpy(d_kc_tab, ktab.data(), ktab.size() * sizeof(__half*), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vc_tab, vtab.data(), vtab.size() * sizeof(__half*), cudaMemcpyHostToDevice));
+        size_t fr1 = 0;
+        CK(cudaMemGetInfo(&fr1, &tot));
+        buf_bytes = fr0 > fr1 ? (uint64_t) (fr0 - fr1) : 0;
+        select(0);
+    }
+
+    void select(int i) {
+        sess[(size_t) cur].pos = pos;
+        cur = i;
+        pos = sess[(size_t) cur].pos;
+        sess[(size_t) cur].used = ++use_clock;
+    }
+    void reset() { pos = 0; }
+
+    // ---- decode-path products (T <= kGemmT rows): q8_1 activations, the native MMVQ in batches of 8 columns
+    void quant(const float* xin, int n, int T, uint8_t* qdst) { K::native_quantize_q8_1(xin, qdst, n * T, 1, st); }
+    void mmv(const Mat& w, const uint8_t* qx, float* out, int T) {
+        const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
+        for (int c0 = 0; c0 < T; c0 += 8) {
+            const int nc = std::min(8, T - c0);
+            K::native_mmvq(w.type, w.d, qx + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in, w.n_out, nc, st);
+        }
+    }
+    // ---- prompt-path products: FP16 activations, the GGUF blocks dequantized
+    void to16(const float* xin, int64_t n, __half* dst) { k_to_f16<<<grid1(n), 256, 0, st>>>(xin, dst, n); }
+    void gmm(const Mat& w, const __half* xin, float* out, int T) {
+        gemm.native(reinterpret_cast<const uint16_t*>(xin), w.type, w.d, out, T, w.n_out, w.n_in);
+    }
+    // STRATA_G4_SGEMM=1: the prompt's products in FP32 - the GGUF blocks dequantized to FP32 (in row slices of at most
+    // kWf32 values), the activations as they are (FP32), cublasSgemm (Pascal's fast GEMM: cuBLAS takes slow Maxwell
+    // kernels for FP16 operands there, see prefill/gemm.cu's STRATA_DENSE_F32 note)
+    bool sgemm = std::getenv("STRATA_G4_SGEMM") && std::getenv("STRATA_G4_SGEMM")[0] == '1';
+    static constexpr size_t kWf32 = (size_t) 8 << 20;
+    float* wf32 = nullptr;
+    void sgmm(int type, const void* W, int n_out, int n_in, const float* x, int ldx, float* out, int T) {
+        const int rows = (int) std::min<size_t>((size_t) n_out, kWf32 / (size_t) n_in);
+        const float one = 1.0f, zero = 0.0f;
+        for (int r0 = 0; r0 < n_out; r0 += rows) {
+            const int n = std::min(rows, n_out - r0);
+            strata::kernels::dequant_f32(type, W, r0, n, n_in, wf32, st);
+            CB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, T, n_in, &one, wf32, n_in, x, ldx, &zero, out + r0, n_out));
+        }
+    }
+    void gmm32(const Mat& w, const float* x, float* out, int T) { sgmm(w.type, w.d, w.n_out, w.n_in, x, w.n_in, out, T); }
+
+    /// Attention of layer li for T rows (positions p0 ..): q (normed, roped) -> att.
+    void attention(int li, int T, int64_t p0, bool graph_mode, int stage_lo) {
+        const Layer& L = m->layers[(size_t) li];
+        Sess& ss = sess[(size_t) cur];
+        const int H = m->H, HD = L.hd, HKV = L.hkv, G = H / HKV;
+        const int win = L.global ? 0 : m->swa;
+        if (T <= kGemmT) {
+            RowSel rs;
+            if (rows_mode) {
+                rs.pos = d_rpos;
+                rs.slot = d_rslot;
+                rs.kc = d_kc_tab + (size_t) li * n_sess;
+                rs.vc = d_vc_tab + (size_t) li * n_sess;
+            }
+            const __half* kc = rows_mode ? nullptr : ss.kc[(size_t) li];
+            const __half* vc = rows_mode ? nullptr : ss.vc[(size_t) li];
+            const int ncell = L.global ? ctx : W;
+            if (L.global) {
+                const int nc = graph_mode || rows_mode ? nchunk_g : (int) std::min<int64_t>(nchunk_g, (p0 + T + kChunkG - 1) / kChunkG);
+                if (G != 8 || HD != 512) { std::fprintf(stderr, "strata-gemma4: global layer geometry\n"); std::exit(1); }
+                if (kvq) k_attn_dec<512, 8, kChunkG, true><<<dim3(nc, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, 0, nchunk_g, pacc, pm, pl, rs);
+                else k_attn_dec<512, 8, kChunkG, false><<<dim3(nc, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, 0, nchunk_g, pacc, pm, pl, rs);
+                k_attn_merge<<<T * H, 256, 0, st>>>(pacc, pm, pl, H, HD, pos0, 0, kChunkG, nchunk_g, att, rs);
+            } else {
+                if (G != 2 || HD != 256) { std::fprintf(stderr, "strata-gemma4: sliding layer geometry\n"); std::exit(1); }
+                if (kvq) k_attn_dec<256, 2, kChunkS, true><<<dim3(nchunk_s, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, win, nchunk_s, pacc, pm, pl, rs);
+                else k_attn_dec<256, 2, kChunkS, false><<<dim3(nchunk_s, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, win, nchunk_s, pacc, pm, pl, rs);
+                k_attn_merge<<<T * H, 256, 0, st>>>(pacc, pm, pl, H, HD, pos0, win, kChunkS, nchunk_s, att, rs);
+            }
+            return;
+        }
+        // a prompt chunk, one KV head at a time: scores = Q K^T (its G query heads one strided batch, FP16 operands,
+        // FP32 sums), the masked softmax, out = P V with FP16 probabilities.  --kv int8 dequantizes the head's cells
+        // first; STRATA_G4_ATT_F32 (tests) keeps P and V in FP32 (1) and Q and K too (2)
+        const int P = (int) p0 + T;
+        const __half* Kb;
+        const __half* Vb;
+        int R, kpos0;
+        size_t kstride;   // halves between KV heads (fp16 operands in place)
+        const bool cache_q8 = L.global && kvq;   // (the sliding layers' staging rows are FP16 whatever --kv says)
+        if (L.global) {
+            Kb = ss.kc[(size_t) li];
+            Vb = ss.vc[(size_t) li];
+            R = P;
+            kpos0 = 0;
+            kstride = (size_t) ctx * HD;
+        } else {
+            Kb = k16;
+            Vb = v16;
+            R = P - stage_lo;
+            kpos0 = stage_lo;
+            kstride = (size_t) stage_rows * HD;
+        }
+        const int ldp = (R + 7) / 8 * 8;
+        // query slices: within the score budget, and on a sliding layer at most kSlideQ queries, so a slice scores only
+        // the keys its queries can see (its window: 1023 + kSlideQ cells, not 1023 + the chunk)
+        static const int slide_q = std::getenv("STRATA_G4_SLIDE_Q") ? std::max(16, std::atoi(std::getenv("STRATA_G4_SLIDE_Q"))) : 256;
+        int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (att_floats / ((size_t) G * ldp))));
+        if (!L.global && slice_keys) tq = std::min(tq, slide_q);
+        if (!(att_f32 & 2)) to16(q, (int64_t) T * H * HD, q16);
+        const float one = 1.0f, zero = 0.0f;
+        for (int kvh = 0; kvh < HKV; ++kvh) {
+            // this head's operands
+            const __half* Kh = Kb + (size_t) kvh * kstride;
+            const __half* Vh = Vb + (size_t) kvh * kstride;
+            const size_t rows = L.global ? (size_t) HKV * ctx : (size_t) HKV * stage_rows;
+            const size_t row0 = L.global ? (size_t) kvh * ctx : (size_t) kvh * stage_rows;
+            if (att_f32 & 2) k_kv_rows<<<R, HD / 2, 0, st>>>(Kb, cache_q8, rows, row0, HD, nullptr, gkf);
+            else if (cache_q8) { k_kv_rows<<<R, HD / 2, 0, st>>>(Kb, 1, rows, row0, HD, gk16, nullptr); Kh = gk16; }
+            if (att_f32 & 1) k_kv_rows<<<R, HD / 2, 0, st>>>(Vb, cache_q8, rows, row0, HD, nullptr, gvf);
+            else if (cache_q8) { k_kv_rows<<<R, HD / 2, 0, st>>>(Vb, 1, rows, row0, HD, gv16, nullptr); Vh = gv16; }
+            for (int t0 = 0; t0 < T; t0 += tq) {
+                const int nt = std::min(tq, T - t0);
+                float* Oh = att + ((size_t) t0 * H + (size_t) kvh * G) * HD;
+                // this slice's keys: [ks, its last query's position]; (STRATA_G4_SLICE_KEYS=0: every chunk key, as before)
+                const int qlo = (int) p0 + t0, qhi = qlo + nt - 1;
+                const int ks = slice_keys ? (win > 0 ? std::max(kpos0, qlo - win + 1) : kpos0) : kpos0;
+                const int Rs = slice_keys ? qhi + 1 - ks : R;
+                const size_t ro = (size_t) (ks - kpos0) * HD;   // the slice's first key row
+                const int lds = (Rs + 7) / 8 * 8;
+                if (att_f32 & 2) {
+                    const float* Qf = q + ((size_t) t0 * H + (size_t) kvh * G) * HD;
+                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_T, CUBLAS_OP_N, Rs, nt, HD, &one, gkf + ro, HD, 0, Qf, H * HD,
+                                                 HD, &zero, att_s, lds, (long long) nt * lds, G));
+                } else {
+                    const __half* Qh = q16 + ((size_t) t0 * H + (size_t) kvh * G) * HD;
+                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, Rs, nt, HD, &one, Kh + ro, CUDA_R_16F, HD, 0,
+                                                  Qh, CUDA_R_16F, H * HD, HD, &zero, att_s, CUDA_R_32F, lds, (long long) nt * lds,
+                                                  G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                }
+                k_softmax_mask<<<dim3(nt, G), 256, 0, st>>>(att_s, (att_f32 & 1) ? nullptr : p16, lds, nt, Rs, qlo, ks, win);
+                if (att_f32 & 1) {
+                    CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, Rs, &one, gvf + ro, HD, 0, att_s, lds,
+                                                 (long long) nt * lds, &zero, Oh, H * HD, HD, G));
+                } else {
+                    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, Rs, &one, Vh + ro, CUDA_R_16F, HD, 0,
+                                                  p16, CUDA_R_16F, lds, (long long) nt * lds, &zero, Oh, CUDA_R_32F, H * HD, HD,
+                                                  G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                }
+            }
+        }
+    }
+
+    /// One layer for T rows: x (the residual) -> the next layer's input; `hout` = rms(x) * wn (the next norm).
+    // ---- STRATA_G4_PREFILL_TIMING=1: a prompt chunk's time per stage of every layer (CUDA events; a chunk is eager)
+    enum { kStQkv, kStPrep, kStAttn, kStOut, kStDense, kStRouter, kStSort, kStGU, kStDown, kStEnd, kStHead, kStN };
+    bool timing = std::getenv("STRATA_G4_PREFILL_TIMING") != nullptr;
+    bool tmr_on = false;
+    std::vector<cudaEvent_t> tev;
+    std::vector<int> tid_;
+    size_t tn = 0;
+    double tsum[kStN] = {};
+    long long t_tokens = 0;
+    void tmark(int stage) {
+        if (!tmr_on) return;
+        if (tn == tev.size()) { cudaEvent_t e; CK(cudaEventCreate(&e)); tev.push_back(e); tid_.push_back(0); }
+        CK(cudaEventRecord(tev[tn], st));
+        tid_[tn++] = stage;
+    }
+    void tcollect() {   // after the chunk's sync: each mark's time since the one before goes to the mark's stage
+        for (size_t i = 1; i < tn; ++i) {
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, tev[i - 1], tev[i]));
+            tsum[tid_[i]] += ms;
+        }
+        tn = 0;
+    }
+    void treport() {
+        static const char* nm[kStN] = {"q/k/v GEMMs", "norm+rope+K/V", "attention", "out GEMM", "dense FFN", "router+top8",
+                                       "expert sort (host sync)", "expert gate/up", "expert down", "layer end", "embed/head"};
+        double tot = 0;
+        for (double v : tsum) tot += v;
+        if (tot <= 0) return;
+        std::fprintf(stderr, "strata-gemma4: prompt timing, %lld tokens, %.1f ms on the GPU stream:\n", t_tokens, tot);
+        for (int i = 0; i < kStN; ++i)
+            std::fprintf(stderr, "  %-24s %9.1f ms  %5.1f%%\n", nm[i], tsum[i], 100.0 * tsum[i] / tot);
+        for (double& v : tsum) v = 0;
+        t_tokens = 0;
+    }
+
+    void layer(int li, int T, int64_t p0, bool graph_mode, const float* wn, float* hout) {
+        const Layer& L = m->layers[(size_t) li];
+        Sess& ss = sess[(size_t) cur];
+        const int N = m->N, H = m->H, HD = L.hd, HKV = L.hkv, NQ = H * HD, NKV = HKV * HD;
+        const int Kx = m->Kx, FFE = m->FFE, E = m->E;
+        const bool big = T > kGemmT;
+        // projections
+        if (big) {
+            if (sgemm) {
+                gmm32(L.wq, h, qr, T);
+                gmm32(L.wk, h, kr, T);
+                if (L.has_v) gmm32(L.wv, h, vr, T);
+            } else {
+                to16(h, (int64_t) T * N, x16);
+                gmm(L.wq, x16, qr, T);
+                gmm(L.wk, x16, kr, T);
+                if (L.has_v) gmm(L.wv, x16, vr, T);
+            }
+        } else {
+            quant(h, N, T, xq);
+            mmv(L.wq, xq, qr, T);
+            mmv(L.wk, xq, kr, T);
+            if (L.has_v) mmv(L.wv, xq, vr, T);
+        }
+        tmark(kStQkv);
+        const float* vsrc = L.has_v ? vr : kr;
+        // q / k / v prepared; K / V into the cache (a sliding layer's prompt chunk: into the staging rows after the
+        // window's cells, gathered from the ring first)
+        int stage_lo = 0, stage_off = -1;
+        __half* kdst = ss.kc[(size_t) li];
+        __half* vdst = ss.vc[(size_t) li];
+        int kv_stride = L.global ? ctx : W;
+        if (big && !L.global) {
+            stage_lo = (int) std::max<int64_t>(0, p0 - (m->swa - 1));
+            stage_off = (int) (p0 - stage_lo);
+            if (stage_off > 0)
+                k_ring_gather<<<dim3(stage_off, HKV), HD / 2, 0, st>>>(ss.kc[(size_t) li], ss.vc[(size_t) li], W, stage_lo, k16,
+                                                                     v16, stage_rows, HD, kvq);
+            kdst = k16;
+            vdst = v16;
+            kv_stride = stage_rows;
+        }
+        RowSel rs;
+        if (rows_mode) {
+            rs.pos = d_rpos;
+            rs.slot = d_rslot;
+            rs.kc = d_kc_tab + (size_t) li * n_sess;
+            rs.vc = d_vc_tab + (size_t) li * n_sess;
+        }
+        k_attn_prep<<<dim3(H + 2 * HKV, T), HD / 2, 0, st>>>(qr, kr, vsrc, NQ, NKV, NKV, L.q_norm, L.k_norm,
+                                                             L.global ? m->rope_freqs : nullptr, L.theta_scale, q, kdst, vdst,
+                                                             H, HKV, HD, pos0, L.global ? ctx : W, kv_stride, stage_off,
+                                                             m->eps, rs, kvq);
+        tmark(kStPrep);
+        attention(li, T, p0, graph_mode, stage_lo);
+        tmark(kStAttn);
+        if (big && !L.global) {   // the chunk's K / V (its last W rows) into the ring
+            const int R = (int) (p0 + T - stage_lo);
+            const int r0 = std::max(stage_off, R - W);
+            k_ring_scatter<<<dim3(R - r0, HKV), HD / 2, 0, st>>>(k16, v16, stage_rows, r0, stage_lo, ss.kc[(size_t) li],
+                                                                ss.vc[(size_t) li], W, HD, kvq);
+        }
+        // the output projection
+        if (big) {
+            if (sgemm) gmm32(L.wo, att, o, T);
+            else {
+                to16(att, (int64_t) T * NQ, x16);
+                gmm(L.wo, x16, o, T);
+            }
+        } else {
+            quant(att, NQ, T, xq);
+            mmv(L.wo, xq, o, T);
+        }
+        tmark(kStOut);
+        k_post_attn<<<T, 256, 0, st>>>(x, o, L.post_attn, L.ffn_norm, L.pre2, L.rscale, 1.0f / sqrtf((float) N), h1, h2,
+                                       rin, N, m->eps);
+        // the router
+        if (T <= kGemmT) {
+            k_gemv_f32<<<dim3((E + 7) / 8, T), 256, 0, st>>>(L.router, rin, lr, N, E);
+        } else {
+            const float one = 1.0f, zero = 0.0f;
+            CB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, E, T, N, &one, L.router, N, rin, N, &zero, lr, E));
+        }
+        k_topk<<<(T + 7) / 8, 256, 0, st>>>(lr, E, Kx, L.dscale, ids, wts, T);
+        tmark(kStRouter);
+        // the dense FFN
+        if (big) {
+            if (sgemm) {
+                gmm32(L.gate, h1, gb, T);
+                gmm32(L.up, h1, ub, T);
+                k_geglu_inplace<<<grid1((int64_t) T * m->FF), 256, 0, st>>>(gb, ub, m->FF, m->FF, T);
+                gmm32(L.down, gb, mlp, T);
+            } else {
+                to16(h1, (int64_t) T * N, x16);
+                gmm(L.gate, x16, gb, T);
+                gmm(L.up, x16, ub, T);
+                k_geglu_f16<<<grid1((int64_t) T * m->FF), 256, 0, st>>>(gb, ub, m->FF, m->FF, T, x16);
+                gmm(L.down, x16, mlp, T);
+            }
+        } else {
+            quant(h1, N, T, xq);
+            mmv(L.gate, xq, gb, T);
+            mmv(L.up, xq, ub, T);
+            k_geglu_q8<<<grid1((int64_t) T * (m->FF / 32), 8), 256, 0, st>>>(gb, ub, m->FF, m->FF, T, xq);
+            Mat dn = L.down;
+            mmv(dn, xq, mlp, T);
+        }
+        tmark(kStDense);
+        // the experts
+        const int n_ent = T * Kx;
+        const int32_t* prow = nullptr;
+        if (big) {
+            CK(cudaMemsetAsync(cnt, 0, (size_t) E * 4, st));
+            k_count<<<grid1(n_ent), 256, 0, st>>>(ids, n_ent, cnt);
+            CK(cudaMemcpyAsync(h_cnt, cnt, (size_t) E * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            int32_t off[256];
+            int acc = 0;
+            for (int e = 0; e < E; ++e) { off[e] = acc; acc += h_cnt[e]; }
+            std::memcpy(hpin + 512, off, (size_t) E * 4);
+            CK(cudaMemcpyAsync(cur_d, hpin + 512, (size_t) E * 4, cudaMemcpyHostToDevice, st));
+            k_scatter<<<grid1(n_ent), 256, 0, st>>>(ids, n_ent, Kx, cur_d, src_tok, ent_of);
+            CK(cudaMemsetAsync(moe, 0, (size_t) T * N * 4, st));
+            tmark(kStSort);
+            // one expert at a time: its rows gathered (FP16), gate/up, GELU x up (FP16), down, the weighted rows summed
+            for (int e = 0; e < E; ++e) {
+                const int c = h_cnt[e];
+                if (c == 0) continue;
+                if (sgemm) {   // (the gathered rows in edn: dead before the down rows land there)
+                    k_gather_f32<<<c, 256, 0, st>>>(h2, src_tok + off[e], N, edn);
+                    sgmm(2, L.gu + (size_t) e * L.gu_bytes, 2 * FFE, N, edn, N, egu, c);
+                    k_geglu_inplace<<<grid1((int64_t) c * FFE), 256, 0, st>>>(egu, egu + FFE, 2 * FFE, FFE, c);
+                    tmark(kStGU);
+                    sgmm(2, L.dn + (size_t) e * L.dn_bytes, N, FFE, egu, 2 * FFE, edn, c);
+                } else {
+                    k_gather_f16<<<c, 256, 0, st>>>(h2, src_tok + off[e], N, ex16);
+                    gemm.native(reinterpret_cast<const uint16_t*>(ex16), 2, L.gu + (size_t) e * L.gu_bytes, egu, c, 2 * FFE, N);
+                    k_geglu_f16<<<grid1((int64_t) c * FFE), 256, 0, st>>>(egu, egu + FFE, 2 * FFE, FFE, c, ea16);
+                    tmark(kStGU);
+                    gemm.native(reinterpret_cast<const uint16_t*>(ea16), 2, L.dn + (size_t) e * L.dn_bytes, edn, c, N, FFE);
+                }
+                k_acc_rows<<<c, 256, 0, st>>>(moe, edn, src_tok + off[e], ent_of + off[e], wts, N);
+                tmark(kStDown);
+            }
+        } else {
+            quant(h2, N, T, xq);
+            k_q4_ids<32><<<dim3((2 * FFE + 7) / 8, n_ent), 256, 0, st>>>(L.gu, L.gu_bytes, N, 2 * FFE, ids, Kx, xq, gu);
+            k_geglu_q8<<<grid1((int64_t) n_ent * (FFE / 32), 8), 256, 0, st>>>(gu, gu + FFE, 2 * FFE, FFE, n_ent, aq);
+            k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, st>>>(L.dn, L.dn_bytes, FFE, N, ids, 1, aq, parts);
+        }
+        if (!big) tmark(kStDown);
+        // (a prompt chunk: the experts' weighted sum is already in `moe`; the layer end takes it as one part of weight 1)
+        k_layer_end<<<T, 256, (size_t) 2 * N * sizeof(float), st>>>(x, mlp, big ? moe : parts, prow, big ? ones : wts,
+                                                                   big ? 1 : Kx, L.post1, L.post2, L.postf, L.out_scale, wn,
+                                                                   hout, N, m->eps);
+        tmark(kStEnd);
+    }
+
+    /// The model over T rows (device `tok`, positions at *pos0 = p0): `heads` rows from the end get logits and picks.
+    void forward(int T, int64_t p0, int heads, bool graph_mode) {
+        const int N = m->N;
+        tmr_on = timing && T > kGemmT;
+        tmark(kStHead);
+        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
+        k_embed_post<<<T, 256, 0, st>>>(x, sqrtf((float) N), m->layers[0].attn_norm, h, N, m->eps);
+        tmark(kStHead);
+        for (int l = 0; l < m->n_layer; ++l) {
+            const bool last = l + 1 == m->n_layer;
+            layer(l, T, p0, graph_mode, last ? m->out_norm : m->layers[(size_t) l + 1].attn_norm, last ? hfin : h);
+            if (dump_layers) {   // --dump-layers (eager only): x after the layer, [pos][layer][n_embd] once the rows are in
+                CK(cudaStreamSynchronize(st));
+                std::vector<float> rows((size_t) T * N);
+                CK(cudaMemcpy(rows.data(), x, rows.size() * 4, cudaMemcpyDeviceToHost));
+                if (dump_rows.size() < (size_t) T * m->n_layer * N) dump_rows.resize((size_t) T * m->n_layer * N);
+                for (int t = 0; t < T; ++t)
+                    std::memcpy(dump_rows.data() + ((size_t) t * m->n_layer + l) * N, rows.data() + (size_t) t * N, (size_t) N * 4);
+            }
+        }
+        if (dump_layers) std::fwrite(dump_rows.data(), 4, (size_t) T * m->n_layer * N, dump_layers);
+        if (heads > 0) head_rows(hfin + (size_t) (T - heads) * N, heads);
+        tmark(kStHead);
+        if (tmr_on) {
+            CK(cudaStreamSynchronize(st));
+            tcollect();
+            t_tokens += T;
+        }
+        tmr_on = false;
+    }
+    FILE* dump_layers = nullptr;
+    std::vector<int64_t> split_at;   // STRATA_G4_SPLIT_AT=a,b,..: chunk boundaries at these positions (tests: a fresh read
+                                     // with a resumed read's boundaries must give its exact state)
+    std::vector<float> dump_rows;
+    void head_rows(const float* hn, int n) {
+        const int N = m->N;
+        quant(hn, N, n, xq);
+        const size_t qb = K::native_q8_1_bytes(N, 1);
+        for (int c0 = 0; c0 < n; c0 += 8) {
+            const int nc = std::min(8, n - c0);
+            K::native_mmvq(m->embd_type, m->embd, xq + (size_t) c0 * qb, logits + (size_t) c0 * m->vocab, N, m->vocab, nc, st);
+        }
+        if (m->softcap > 0.f) k_softcap<<<grid1((int64_t) n * m->vocab), 256, 0, st>>>(logits, (int64_t) n * m->vocab, m->softcap);
+        k_argmax<<<dim3(kArgBlocks, n), 256, 0, st>>>(logits, m->vocab, pick, amv, ami, false);
+        k_argmax<<<dim3(1, n), 256, 0, st>>>(logits, kArgBlocks, pick, amv, ami, true);
+    }
+
+    template <class F> void graph_run(cudaGraphExec_t& gx, F body) {
+        if (!use_graph) { body(); return; }
+        if (!gx) {
+            cudaGraph_t graph = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            body();
+            CK(cudaStreamEndCapture(st, &graph));
+            CK(cudaGraphInstantiate(&gx, graph, 0));
+            CK(cudaGraphDestroy(graph));
+        }
+        CK(cudaGraphLaunch(gx, st));
+    }
+
+    /// Reads n tokens into the current session from `pos`; on_chunk(done) after each chunk (false: stop there).  The
+    /// last chunk's last row gets logits.  `ckpt_at` (> pos): a chunk boundary there and a checkpoint of the ring.
+    template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_, int64_t ckpt_at = -1) {
+        auto on_chunk = [&](int64_t done) -> bool {
+            if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
+                on_chunk_(done);
+                return true;
+            } else {
+                return on_chunk_(done);
+            }
+        };
+        if (n == 1) {
+            CK(cudaStreamSynchronize(st));
+            hpin[0] = toks[0];
+            hpin[1] = (int32_t) pos;
+            CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            graph_run(sess[(size_t) cur].g1, [&] { forward(1, pos, 1, use_graph); });
+            pos += 1;
+            on_chunk(1);
+            return 1;
+        }
+        for (int64_t i = 0; i < n;) {
+            int64_t T = std::min<int64_t>(tmax, n - i);
+            if (ckpt_at > pos && ckpt_at < pos + T) T = ckpt_at - pos;   // a chunk boundary at the checkpoint
+            for (int64_t b : split_at)                                    // STRATA_G4_SPLIT_AT (tests): more boundaries
+                if (b > pos && b < pos + T) T = b - pos;
+            CK(cudaStreamSynchronize(st));
+            hpin[1] = (int32_t) pos;
+            CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            forward((int) T, pos, i + T == n ? 1 : 0, false);
+            pos += T;
+            i += T;
+            CK(cudaStreamSynchronize(st));
+            if (pos == ckpt_at) ckpt_save(sess[(size_t) cur], pos);
+            if (!on_chunk(i)) return i;
+        }
+        return n;
+    }
+
+    // ---- checkpoints of the sliding layers' ring (the global layers keep every cell, so the ring is the only state a
+    // shorter prefix needs back): a request whose prompt leaves the held tokens before their end resumes at the newest
+    // checkpoint at or below the divergence, in pinned host memory (ckpt_slots per session, the least recently used goes)
+    void ckpt_save(Sess& ss, int64_t p) {
+        if (ckpt_slots <= 0) return;
+        if (ss.ck_host.empty()) {
+            ss.ck_host.assign((size_t) ckpt_slots, nullptr);
+            ss.ck.assign((size_t) ckpt_slots, Ckpt{});
+        }
+        size_t slot = 0;
+        for (size_t i = 0; i < ss.ck.size(); ++i) {
+            if (ss.ck[i].pos == p) { slot = i; break; }
+            if (ss.ck[i].pos < 0) { slot = i; break; }
+            if (ss.ck[i].used < ss.ck[slot].used) slot = i;
+        }
+        if (!ss.ck_host[slot]) {
+            if (cudaMallocHost(&ss.ck_host[slot], ss.ring_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ss.ck_host[slot] = nullptr;
+                return;
+            }
+        }
+        CK(cudaMemcpyAsync(ss.ck_host[slot], ss.ring, ss.ring_bytes, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        ss.ck[slot].pos = p;
+        ss.ck[slot].used = ++use_clock;
+    }
+    /// The newest checkpoint at or below p, or -1.
+    int64_t ckpt_at_or_below(const Sess& ss, int64_t p) const {
+        int64_t best = -1;
+        for (const Ckpt& c : ss.ck)
+            if (c.pos >= 0 && c.pos <= p && c.pos > best) best = c.pos;
+        return best;
+    }
+    void ckpt_restore(Sess& ss, int64_t p) {
+        for (size_t i = 0; i < ss.ck.size(); ++i)
+            if (ss.ck[i].pos == p) {
+                CK(cudaMemcpyAsync(ss.ring, ss.ck_host[i], ss.ring_bytes, cudaMemcpyHostToDevice, st));
+                CK(cudaStreamSynchronize(st));
+                ss.ck[i].used = ++use_clock;
+                return;
+            }
+    }
+    /// Checkpoints above position p describe tokens the session no longer holds: dropped.
+    void ckpt_drop_above(Sess& ss, int64_t p) {
+        for (Ckpt& c : ss.ck)
+            if (c.pos > p) c.pos = -1;
+    }
+
+    int greedy() {
+        CK(cudaMemcpyAsync(hpin + 8, pick, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        return hpin[8];
+    }
+    void host_logits(std::vector<float>& out, int row = 0) {
+        out.resize((size_t) m->vocab);
+        CK(cudaMemcpyAsync(out.data(), logits + (size_t) row * m->vocab, (size_t) m->vocab * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+    }
+
+    // ---- batch windows: the next token of several sessions in one forward (one row each)
+    struct Row { int slot; int32_t tok; };
+    std::map<int, cudaGraphExec_t> row_graphs;
+    int32_t rows_pick[kGemmT] = {};
+    void step_rows(const Row* rows, int nb) {
+        CK(cudaStreamSynchronize(st));
+        for (int r = 0; r < nb; ++r) {
+            hpin[r] = rows[r].tok;
+            hpin[16 + r] = (int32_t) sess[(size_t) rows[r].slot].pos;
+            hpin[32 + r] = rows[r].slot;
+        }
+        CK(cudaMemcpyAsync(tok, hpin, (size_t) nb * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rpos, hpin + 16, (size_t) nb * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hpin + 32, (size_t) nb * 4, cudaMemcpyHostToDevice, st));
+        rows_mode = true;
+        auto it = row_graphs.find(nb);
+        if (it == row_graphs.end()) it = row_graphs.emplace(nb, nullptr).first;
+        graph_run(it->second, [&] { forward(nb, 0, nb, true); });
+        rows_mode = false;
+        CK(cudaMemcpyAsync(hpin + 48, pick, (size_t) nb * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        for (int r = 0; r < nb; ++r) {
+            rows_pick[r] = hpin[48 + r];
+            Sess& ss = sess[(size_t) rows[r].slot];
+            ss.pos += 1;
+            if (rows[r].slot == cur) pos = ss.pos;
+        }
+    }
+
+    void warmup() {
+        // one decode step and one small prompt chunk on a scratch state (captures the one-token graph's kernels'
+        // first-launch costs and cuBLAS's handles), then the state is cleared
+        const int32_t t2[16] = {2, 105, 2364, 107, 9259, 236764, 106, 107, 105, 4368, 107, 2, 2, 2, 2, 2};
+        reset();
+        process(t2, 16, [](int64_t) {});
+        const int32_t one = 2;
+        process(&one, 1, [](int64_t) {});
+        (void) greedy();
+        reset();
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ sampling
+using strata::qwen35::Sampling;
+
+int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+    strata::qwen35::apply_penalties(lg, s, hist);
+    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
+    std::vector<int> idx(lg.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
+    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+    idx.resize((size_t) kk);
+    std::vector<double> p(idx.size());
+    const double mx = lg[(size_t) idx[0]];
+    double sum = 0;
+    for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
+    size_t keep = idx.size();
+    double cum = 0;
+    for (size_t i = 0; i < idx.size(); ++i) {
+        if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
+        cum += p[i] / sum;
+        if (cum >= s.top_p) { keep = i + 1; break; }
+    }
+    keep = std::max<size_t>(1, keep);
+    double tot = 0;
+    for (size_t i = 0; i < keep; ++i) tot += p[i];
+    std::uniform_real_distribution<double> u(0.0, tot);
+    double r = u(rng);
+    for (size_t i = 0; i < keep; ++i) {
+        if ((r -= p[i]) <= 0) return idx[i];
+    }
+    return idx[keep - 1];
+}
+
+std::vector<int32_t> parse_ids(const char* s) {
+    std::vector<int32_t> v;
+    while (*s) {
+        while (*s == ',' || *s == ' ' || *s == '\n' || *s == '\r') ++s;
+        if (!*s) break;
+        char* e = nullptr;
+        const long x = std::strtol(s, &e, 10);
+        if (e == s) break;
+        v.push_back((int32_t) x);
+        s = e;
+    }
+    return v;
+}
+
+// ------------------------------------------------------------------------------------------------ serve
+/// A batch slot: a session decoding (its next token is `x`, not yet in the state).
+struct Slot {
+    bool active = false, stop = false;
+    int32_t x = 0;
+    int64_t produced = 0, max_new = 0;
+    Sampling smp;
+    std::mt19937_64 rng;
+    std::vector<int32_t> hist;
+    Clock::time_point t0;
+};
+
+/// The engine protocol (serve/server.py), strata-q36's lines: GEN alone; with --batch N also BGEN <slot> (the prompt
+/// is read into that slot's session between the other slots' windows, then its tokens come as BT lines until BDONE),
+/// BSTOP <slot>, and STOP for the request on the control lines.  No GENI (text only).
+struct Serve {
+    Engine& E;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> lines;
+    bool eof = false;
+    std::atomic<bool> stop{false};
+    std::vector<Slot> slots;
+    int n_active = 0;
+    std::vector<float> lg;
+    int read_windows = 1;
+    int64_t ckpt_margin = 16;   // the checkpoint a prompt leaves: this many tokens before its end
+
+    bool trace = std::getenv("STRATA_G4_TRACE") != nullptr;   // tests: each emitted token's top-2 logprobs on stderr
+    std::vector<float> tl;
+    void trace_tok(const char* what, int row, int tok) {
+        if (!trace) return;
+        E.host_logits(tl, row);
+        int a = 0, b = -1;
+        for (int j = 1; j < (int) tl.size(); ++j) if (tl[(size_t) j] > tl[(size_t) a]) a = j;
+        for (int j = 0; j < (int) tl.size(); ++j) if (j != a && (b < 0 || tl[(size_t) j] > tl[(size_t) b])) b = j;
+        double z = 0;
+        for (float v : tl) z += std::exp((double) v - tl[(size_t) a]);
+        const double lz = std::log(z) + tl[(size_t) a];
+        std::fprintf(stderr, "trace %s tok %d top %d %.4f %d %.4f\n", what, tok, a, tl[(size_t) a] - lz, b, tl[(size_t) b] - lz);
+    }
+    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
+        if (const char* v = std::getenv("STRATA_G4_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+        if (const char* v = std::getenv("STRATA_G4_CKPT_MARGIN")) ckpt_margin = std::max(1, std::atoi(v));
+    }
+
+    void poll_control() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = lines.begin(); it != lines.end();) {
+            if (it->rfind("BSTOP ", 0) == 0) {
+                const int b = std::atoi(it->c_str() + 6);
+                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+                it = lines.erase(it);
+            } else if (it->rfind("BYIELD", 0) == 0) {
+                it = lines.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    /// One token of every active slot.
+    void window() {
+        poll_control();
+        std::vector<Engine::Row> rows;
+        for (int b = 0; b < E.n_sess; ++b)
+            if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
+        if (rows.empty()) return;
+        E.step_rows(rows.data(), (int) rows.size());
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const int b = rows[r].slot;
+            Slot& sl = slots[(size_t) b];
+            Engine::Sess& ss = E.sess[(size_t) b];
+            ss.live.push_back(sl.x);
+            int y;
+            if (sl.smp.needs_logits()) {
+                E.host_logits(lg, (int) r);
+                y = sample(lg, sl.smp, sl.hist, sl.rng);
+            } else {
+                y = E.rows_pick[r];
+            }
+            trace_tok("BT", (int) r, y);
+            std::printf("BT %d %d\n", b, y);
+            ++sl.produced;
+            sl.hist.push_back(y);
+            const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                              : ss.pos + 1 > E.ctx ? "length" : nullptr;
+            if (fin) {
+                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                sl.active = false;
+                ss.active = false;
+                --n_active;
+            } else {
+                sl.x = y;
+            }
+        }
+        std::fflush(stdout);
+    }
+
+    /// The length a request can resume session ss at: the whole held run when it is a prefix of the prompt (shorter
+    /// than it), else - the ring has moved on past the divergence - the newest checkpoint at or below it, else, when the
+    /// divergence is within the ring's spare cells of the end, the divergence itself; 0 otherwise.
+    bool no_reuse = std::getenv("STRATA_G4_NO_REUSE") != nullptr;   // tests: every request reads its prompt afresh
+    size_t resume_len(const Engine::Sess& ss, const std::vector<int32_t>& ids) const {
+        if (no_reuse) return 0;
+        size_t L = 0;
+        const size_t n = std::min(ss.live.size(), ids.size());
+        while (L < n && ss.live[L] == ids[L]) ++L;
+        if (L == 0 || ids.empty()) return 0;
+        const size_t last = ids.size() - 1;   // the last prompt token is always read (its logits pick the first)
+        if (L > last) L = last;
+        if (L == ss.live.size()) return L;
+        // the ring holds positions [max(0, P - W), P) of the held run P = live.size(); resuming at L needs
+        // [max(0, L - window + 1), L) of them
+        if (std::max<int64_t>(0, (int64_t) L - (E.m->swa - 1)) >= std::max<int64_t>(0, (int64_t) ss.live.size() - E.W)) return L;
+        const int64_t p = E.ckpt_at_or_below(ss, (int64_t) L);
+        return p > 0 ? (size_t) p : 0;
+    }
+
+    int pick_session(const std::vector<int32_t>& ids) const {
+        int best = -1, free_empty = -1, lru = -1;
+        size_t bl = 0;
+        for (int i = 0; i < E.n_sess; ++i) {
+            const Engine::Sess& ss = E.sess[(size_t) i];
+            if (ss.active) continue;
+            const size_t l = resume_len(ss, ids);
+            if (l > bl) { bl = l; best = i; }
+            if (ss.live.empty() && free_empty < 0) free_empty = i;
+            if (lru < 0 || ss.used < E.sess[(size_t) lru].used) lru = i;
+        }
+        return best >= 0 ? best : free_empty >= 0 ? free_empty : lru;
+    }
+
+    void request(const std::string& line) {
+        const bool adm = line[0] == 'B';
+        if (line.rfind("GENI ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+            std::printf("ERR this engine reads text only (no --vision)\n");
+            std::fflush(stdout);
+            return;
+        }
+        if (!adm && line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+            std::fflush(stdout);
+            return;
+        }
+        char* p = const_cast<char*>(line.c_str()) + (adm ? 5 : 4);
+        int slot = -1;
+        if (adm) {
+            char* e1 = nullptr;
+            const long b = std::strtol(p, &e1, 10);
+            p = e1;
+            slot = (int) b;
+            if (e1 == line.c_str() || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
+                std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", E.n_sess < 2 ? 0 : E.n_sess);
+                std::fflush(stdout);
+                return;
+            }
+        }
+        const long long max_new = std::strtoll(p, &p, 10);
+        Sampling smp;
+        for (;;) {
+            while (*p == ' ') ++p;
+            const char* st0 = p;
+            while (*p && *p != ' ') ++p;
+            const std::string tk(st0, (size_t) (p - st0));
+            const size_t eq = tk.find('=');
+            if (tk.empty() || eq == std::string::npos) { p = const_cast<char*>(st0); break; }
+            const std::string key = tk.substr(0, eq);
+            const char* v = tk.c_str() + eq + 1;
+            if (key == "temperature") smp.temperature = std::strtof(v, nullptr);
+            else if (key == "top_p") smp.top_p = std::strtof(v, nullptr);
+            else if (key == "top_k") smp.top_k = std::atoi(v);
+            else if (key == "min_p") smp.min_p = std::strtof(v, nullptr);
+            else if (key == "penalty_last_n") smp.last_n = std::atoi(v);
+            else if (key == "penalty_repeat") smp.repeat = std::strtof(v, nullptr);
+            else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
+            else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
+            else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+        }
+        const std::vector<int32_t> ids = parse_ids(p);
+        if (max_new < 1 || ids.empty()) {
+            std::printf("ERR bad request: max_new or the ids\n");
+            std::fflush(stdout);
+            return;
+        }
+        if ((int64_t) ids.size() + max_new > E.ctx) {
+            std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%d)\n", ids.size(), max_new, E.ctx);
+            std::fflush(stdout);
+            return;
+        }
+        bool bad = false;
+        for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) E.m->vocab;
+        if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
+        stop.store(false);
+        const int s = adm ? slot : pick_session(ids);
+        Engine::Sess& ss = E.sess[(size_t) s];
+        size_t reuse = resume_len(ss, ids);
+        E.select(s);
+        if (reuse == 0) {
+            E.reset();
+            ss.live.clear();
+            E.ckpt_drop_above(ss, -1);
+        } else if (reuse < ss.live.size()) {
+            // the divergence is before the held run's end: a checkpoint of the ring back (or, within the ring's spare
+            // cells of the end, the ring as it is); the global layers' cells of the prefix are still in place
+            const int64_t ck = E.ckpt_at_or_below(ss, (int64_t) reuse);
+            if (ck == (int64_t) reuse) E.ckpt_restore(ss, ck);
+            ss.live.resize(reuse);
+            E.pos = (int64_t) reuse;
+            E.ckpt_drop_above(ss, (int64_t) reuse);
+        }
+        const auto t0 = Clock::now();
+        const int64_t fresh = (int64_t) (ids.size() - reuse);
+        const int64_t ck_at = (int64_t) ids.size() - ckpt_margin;   // a checkpoint shortly before the prompt's end
+        bool cancelled = false;
+        const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
+            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
+                        (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+            std::fflush(stdout);
+            if (n_active > 0 && done < fresh) {
+                poll_control();
+                for (int w = 0; w < read_windows && n_active > 0; ++w) window();
+            } else {
+                poll_control();
+            }
+            if (stop.load() && done < fresh) { cancelled = true; return false; }
+            return true;
+        }, ck_at > (int64_t) reuse ? ck_at : -1);
+        ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
+        E.sess[(size_t) E.cur].pos = E.pos;
+        const double prompt_ms = ms_since(t0);
+        if (cancelled) {
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
+            if (adm) std::printf("BADM %d 0\n", slot);
+            std::fflush(stdout);
+            return;
+        }
+        std::mt19937_64 rng(smp.seed);
+        static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+        std::vector<int32_t> hist = strata::qwen35::penalty_history_start(ids, pen_prompt);
+        const auto d0 = Clock::now();
+        long long produced = 0;
+        const char* finish = "length";
+        int nx = smp.needs_logits() ? -1 : E.greedy();
+        if (adm) {
+            if (smp.needs_logits()) {
+                E.host_logits(lg);
+                nx = sample(lg, smp, hist, rng);
+            }
+            trace_tok("T", 0, nx);
+            std::printf("T %d\n", nx);
+            ++produced;
+            hist.push_back(nx);
+            const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
+                              : E.pos + 1 > E.ctx ? "length" : nullptr;
+            const bool cont = fin == nullptr;
+            std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
+                        ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
+            if (cont) {
+                Slot& sl = slots[(size_t) slot];
+                sl = Slot{};
+                sl.active = true;
+                sl.x = nx;
+                sl.produced = 1;
+                sl.max_new = max_new;
+                sl.smp = smp;
+                sl.rng = rng;
+                sl.hist = hist;
+                sl.t0 = Clock::now();
+                ss.active = true;
+                ++n_active;
+            }
+            std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
+            std::fflush(stdout);
+            std::fprintf(stderr, "strata batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f "
+                         "tok/s)%s\n", slot, ids.size(), reuse, (long long) fresh, prompt_ms,
+                         prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, cont ? "" : ", done at once");
+            return;
+        }
+        bool need_sample = smp.needs_logits();
+        for (;;) {
+            if (need_sample) {
+                E.host_logits(lg);
+                nx = sample(lg, smp, hist, rng);
+            }
+            need_sample = smp.needs_logits();
+            trace_tok("T", 0, nx);
+            std::printf("T %d\n", nx);
+            std::fflush(stdout);
+            ++produced;
+            hist.push_back(nx);
+            if (is_eos(nx)) { finish = "stop"; break; }
+            if (produced >= max_new) break;
+            if (stop.load()) { finish = "cancel"; break; }
+            if (n_active > 0) window();
+            if (E.pos + 1 > E.ctx) break;
+            const int32_t one = nx;
+            E.process(&one, 1, [](int64_t) {});
+            ss.live.push_back(nx);
+            if (!smp.needs_logits()) nx = E.greedy();
+        }
+        E.sess[(size_t) E.cur].pos = E.pos;
+        const double decode_ms = ms_since(d0);
+        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms, decode_ms,
+                    finish, reuse, (long long) fresh);
+        std::fflush(stdout);
+        std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
+                     "%lld generated in %.0f ms (%.1f tok/s) (%s)\n", s, ids.size(), reuse, (long long) fresh, prompt_ms,
+                     prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced, decode_ms,
+                     decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, finish);
+    }
+
+    int run() {
+        if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        std::printf("READY %d stop\n", E.ctx);
+        std::fflush(stdout);
+        std::thread reader([&] {
+            std::string l;
+            while (std::getline(std::cin, l)) {
+                if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (l == "STOP") { stop.store(true); continue; }
+                std::lock_guard<std::mutex> lk(mu);
+                lines.push_back(l);
+                cv.notify_one();
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            eof = true;
+            cv.notify_one();
+        });
+        reader.detach();
+        for (;;) {
+            std::string line;
+            bool have = false;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
+                if (!lines.empty()) {
+                    line = lines.front();
+                    lines.pop_front();
+                    have = true;
+                } else if (n_active == 0) {
+                    return 0;
+                }
+            }
+            if (!have) { window(); continue; }
+            if (line.empty()) continue;
+            if (line.rfind("BSTOP ", 0) == 0) {
+                const int b = std::atoi(line.c_str() + 6);
+                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+            } else if (line.rfind("BYIELD", 0) == 0) {
+            } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
+                request(line);
+            } else {
+                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+                std::fflush(stdout);
+            }
+            if (n_active > 0) window();
+        }
+    }
+};
+
+double gib(uint64_t b) { return (double) b / (double) (1ull << 30); }
+
+void print_info(const Model& m, const std::string& path, int ctx, int chunk, int n_sess, bool q8) {
+    std::printf("strata-gemma4: %s\n", path.c_str());
+    std::printf("  family: %s (architecture %s)\n", strata::model_family_title(strata::ModelFamily::Gemma4),
+                strata::model_family_arch(strata::ModelFamily::Gemma4));
+    std::printf("  tensors: %zu of %zu mapped; layers %d (%d global, %d sliding, window %d)\n", m.n_tensors, m.n_tensors,
+                m.n_layer, m.n_global, m.n_layer - m.n_global, m.swa);
+    std::printf("  dims: n_embd %d, heads %d, head %d (global) / %d (sliding), KV heads %d / %d, dense FFN %d, experts %d "
+                "x %d (top %d)\n", m.N, m.H, m.hd_g, m.hd_s, m.hkv_g, m.hkv_s, m.FF, m.E, m.FFE, m.Kx);
+    int no_v = 0;
+    std::string gl;
+    for (int l = 0; l < m.n_layer; ++l) {
+        if (m.layers[(size_t) l].global) gl += (gl.empty() ? "" : ",") + std::to_string(l);
+        if (!m.layers[(size_t) l].has_v) ++no_v;
+    }
+    std::printf("  global layers: %s; layers without attn_v (V = K before the K norm): %d\n", gl.c_str(), no_v);
+    std::printf("  rope base %.0f (global, with rope_freqs) / %.0f (sliding); eps %g; final softcap %.1f; vocab %d; "
+                "trained context %lld\n", m.base_g, m.base_s, m.eps, m.softcap, m.vocab, (long long) m.ctx_train);
+    std::printf("  end of generation ids: 1 <eos>, 106 <turn|>, 50 <|tool_response>\n");
+    uint64_t g = 0, r = 0;
+    kv_bytes(m, ctx, g, r, q8);
+    std::printf("  memory plan (--max-context %d, --chunk %d, %d session(s), K/V %s):\n", ctx, chunk, n_sess, q8 ? "int8" : "fp16");
+    std::printf("    weights            %8.2f GiB (every tensor in its file type)\n", gib(m.dev_bytes));
+    std::printf("    K/V per session    %8.2f GiB = global %.2f (5 layers x %d cells) + sliding ring %.2f (%d cells)\n",
+                gib(g + r), gib(g), ctx, gib(r), m.swa + kRingExtra);
+    std::printf("    K/V, all sessions  %8.2f GiB\n", gib((g + r) * (uint64_t) n_sess));
+    std::printf("    checkpoints        %8.2f GiB of pinned host memory per session (2 rings)\n", gib(2 * r));
+}
+
+}  // namespace
+
+int strata::gemma4::run(int argc, char** argv) {
+    std::string model, tokens, force, dump_full, tokens_file, dump_layers;
+    int ctx = 32768, chunk = 512, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
+    bool serve_mode = false, graph = true, warm = true, info = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) { std::fprintf(stderr, "strata-gemma4: %s needs a value\n", a.c_str()); std::exit(2); }
+            return argv[++i];
+        };
+        if (a == "--model" || a == "--native") model = next();
+        else if (a == "--max-new") n_gen = std::atoi(next().c_str());
+        else if (a == "--no-token-graph" || a == "--no-graph") graph = false;
+        else if (a == "--gpu") (void) next();
+        else if (a == "--greedy") {}
+        else if (a == "--serve") serve_mode = true;
+        else if (a == "--info") info = true;
+        else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
+        else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 512 : std::atoi(v.c_str()); }
+        else if (a == "--tokens") tokens = next();
+        else if (a == "--n") n_gen = std::atoi(next().c_str());
+        else if (a == "--force") force = next();
+        else if (a == "--dump-full-logits") dump_full = next();
+        else if (a == "--tokens-file") tokens_file = next();   // one prompt of ids per line: "gen[i]:" lines, a fresh state each
+        else if (a == "--dump-layers") dump_layers = next();   // x after every layer, [pos][layer][n_embd] f32 (eager)
+        else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
+        else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
+        else if (a == "--no-warmup") warm = false;
+        else if (a == "--batch" || a == "--slots" || a == "--parallel") batch = std::atoi(next().c_str());
+        else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
+            const std::string v = a == "--kv" ? next() : a.substr(5);
+            if (v == "fp16" || v == "f16" || v == "half") kvq = 0;
+            else if (v == "int8" || v == "q8" || v == "fp8") kvq = 1;   // opt-in: int8 codes, one scale per (KV head, cell)
+            else {
+                std::fprintf(stderr, "strata-gemma4: --kv takes fp16 (the default) or int8, not %s\n", v.c_str());
+                return 2;
+            }
+        } else if (serve_mode && a.rfind("--", 0) == 0) {
+            const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
+            std::fprintf(stderr, "strata-gemma4: ignoring %s%s%s (not an option of this engine)\n", a.c_str(), val ? " " : "",
+                         val ? argv[i + 1] : "");
+            if (val) ++i;
+        } else {
+            std::fprintf(stderr,
+                         "usage: strata-gemma4 --model GGUF [--max-context 32768] [--chunk 512] [--kv fp16|int8] [--batch N] [--no-graph]\n"
+                         "       (--serve | --info | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N --bench-tg N)\n");
+            return 2;
+        }
+    }
+    if (model.empty()) { std::fprintf(stderr, "strata-gemma4: --model is required\n"); return 2; }
+    if (chunk <= kGemmT || chunk > 4096 || ctx < 1024) { std::fprintf(stderr, "strata-gemma4: bad --chunk (9 .. 4096) / --max-context (>= 1024)\n"); return 2; }
+    const int n_sess = std::max(1, batch);
+    Model m;
+    const auto t0 = Clock::now();
+    try {
+        const std::string err = map_model(model, m, !info);
+        if (!err.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", err.c_str()); return 1; }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata-gemma4: %s\n", e.what());
+        return 1;
+    }
+    if (info) {
+        print_info(m, model, ctx, chunk, n_sess, kvq != 0);
+        return 0;
+    }
+    std::fprintf(stderr, "strata-gemma4: %s: %zu tensors mapped, %.2f GiB on the GPU in %.1f s\n", model.c_str(), m.n_tensors,
+                 gib(m.dev_bytes), ms_since(t0) / 1000.0);
+    Engine E;
+    E.use_graph = graph && dump_layers.empty();
+    E.kvq = kvq;
+    if (const char* v = std::getenv("STRATA_G4_ATT_F32")) E.att_f32 = std::max(0, std::min(3, std::atoi(v)));
+    E.init(m, ctx, chunk, n_sess);
+    {
+        uint64_t g = 0, r = 0;
+        kv_bytes(m, ctx, g, r, kvq != 0);
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        std::fprintf(stderr, "strata-gemma4: context %d, chunk %d, %d session(s): K/V %s %.2f GiB (global %.2f + rings %.2f per "
+                     "session), engine buffers and K/V %.2f GiB, %.2f GiB free of %.2f%s\n", ctx, E.tmax, n_sess, kvq ? "int8" : "fp16",
+                     gib((g + r) * (uint64_t) n_sess), gib(g), gib(r), gib(E.buf_bytes), gib(fr), gib(tot),
+                     E.att_f32 ? " (STRATA_G4_ATT_F32: FP32 prompt attention)" : "");
+    }
+    E.reset();
+    if (warm) E.warmup();
+    if (const char* v = std::getenv("STRATA_G4_SPLIT_AT"))
+        for (const int32_t b : parse_ids(v)) E.split_at.push_back(b);
+    if (serve_mode) {
+        Serve sv(E);
+        return sv.run();
+    }
+    if (bench_pp > 0 || bench_tg > 0) {
+        std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
+        std::mt19937 rng(1234);
+        for (auto& t : toks) t = (int32_t) (rng() % 200000u);
+        const int reps = std::getenv("STRATA_G4_BENCH_REPS") ? std::max(1, std::atoi(std::getenv("STRATA_G4_BENCH_REPS"))) : 3;
+        for (int rep = 0; rep < reps; ++rep) {
+            E.reset();
+            const auto a0 = Clock::now();
+            E.process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
+            CK(cudaStreamSynchronize(E.st));
+            const double pp_ms = ms_since(a0);
+            E.treport();
+            const auto a1 = Clock::now();
+            int nx = E.greedy();
+            for (int i = 0; i < bench_tg; ++i) {
+                const int32_t one = nx;
+                E.process(&one, 1, [](int64_t) {});
+                nx = E.greedy();
+            }
+            const double tg_ms = ms_since(a1);
+            std::printf("bench %d: pp%d %.1f tok/s, tg%d %.1f tok/s\n", rep, (int) toks.size(),
+                        (double) toks.size() / (pp_ms / 1000.0), bench_tg, bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+    if (!dump_layers.empty()) E.dump_layers = std::fopen(dump_layers.c_str(), "wb");
+    if (!tokens_file.empty()) {
+        std::FILE* tf = std::fopen(tokens_file.c_str(), "r");
+        if (!tf) { std::fprintf(stderr, "strata-gemma4: cannot open %s\n", tokens_file.c_str()); return 2; }
+        std::string line;
+        int idx = 0;
+        for (int ch = std::fgetc(tf);; ch = std::fgetc(tf)) {
+            if (ch != '\n' && ch != EOF) { line += (char) ch; continue; }
+            const std::vector<int32_t> pr = parse_ids(line.c_str());
+            line.clear();
+            if (!pr.empty()) {
+                E.reset();
+                const auto b0 = Clock::now();
+                E.process(pr.data(), (int64_t) pr.size(), [](int64_t) {});
+                const double pms = ms_since(b0);
+                E.treport();
+                std::vector<int32_t> g;
+                const auto b1 = Clock::now();
+                for (int i = 0; i < n_gen; ++i) {
+                    const int a = E.greedy();
+                    g.push_back(a);
+                    if (i + 1 == n_gen || (int64_t) pr.size() + i + 1 >= ctx) break;
+                    const int32_t nx = a;
+                    E.process(&nx, 1, [](int64_t) {});
+                }
+                std::printf("gen[%d]:", idx);
+                for (int t : g) std::printf(" %d", t);
+                std::printf("\n");
+                std::fflush(stdout);
+                std::fprintf(stderr, "strata-gemma4: [%d] prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms "
+                             "(%.1f tok/s)\n", idx, pr.size(), pms, pr.size() / (pms / 1000.0), g.size(), ms_since(b1),
+                             g.size() / (ms_since(b1) / 1000.0));
+                ++idx;
+            }
+            if (ch == EOF) break;
+        }
+        std::fclose(tf);
+        return 0;
+    }
+    auto ids_arg = [](const std::string& v) -> std::string {   // "@path": the ids from a file (a 32K prompt is too long
+        if (v.empty() || v[0] != '@') return v;                     // for one argument)
+        std::FILE* f = std::fopen(v.c_str() + 1, "rb");
+        if (!f) { std::fprintf(stderr, "strata-gemma4: cannot open %s\n", v.c_str() + 1); std::exit(2); }
+        std::string s;
+        char buf[65536];
+        for (size_t k; (k = std::fread(buf, 1, sizeof buf, f)) > 0;) s.append(buf, k);
+        std::fclose(f);
+        return s;
+    };
+    tokens = ids_arg(tokens);
+    force = ids_arg(force);
+    const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
+    if (prompt.empty()) { std::fprintf(stderr, "strata-gemma4: --tokens, --serve, --info or --bench-pp is required\n"); return 2; }
+    if ((int64_t) prompt.size() + n_gen > ctx) { std::fprintf(stderr, "strata-gemma4: prompt + --n exceeds the context\n"); return 2; }
+    if (!forced.empty()) n_gen = (int) forced.size() + 1;
+    FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    std::vector<float> lg;
+    std::vector<int32_t> gen;
+    const auto a0 = Clock::now();
+    E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
+    const double pp_ms = ms_since(a0);
+    const auto a1 = Clock::now();
+    for (int i = 0; i < n_gen; ++i) {
+        const int a = E.greedy();
+        gen.push_back(a);
+        if (ff) {
+            E.host_logits(lg);
+            std::fwrite(lg.data(), 4, lg.size(), ff);
+        }
+        if (i + 1 == n_gen) break;
+        const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
+        E.process(&nx, 1, [](int64_t) {});
+    }
+    if (ff) std::fclose(ff);
+    if (E.dump_layers) std::fclose(E.dump_layers);
+    std::printf("gen:");
+    for (int t : gen) std::printf(" %d", t);
+    std::printf("\n");
+    std::fprintf(stderr, "strata-gemma4: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
+                 prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(a1),
+                 gen.size() / (ms_since(a1) / 1000.0));
+    return 0;
+}
