@@ -88,3 +88,23 @@ Engine `strata-gemma4`, built from the q36 engine pattern (`engine/src/qwen35/`)
 reading, sliding-window ring cache, conversation cache, GELU expert kernels. Server kind `gemma4` with its own
 tokenizer (SentencePiece-style BPE with byte fallback), chat template, tool-call and thinking dialect. Opt-in: the
 default build and every other family stay byte-identical.
+
+## Server and Terminal side (fork branch `gemma4-serve`)
+
+The engine takes and gives token ids over strata-q36's `--serve` protocol; everything else is on the server's side.
+
+| Part | File | What it does |
+|---|---|---|
+| Tokenizer | `terminal/tools/gemma4_tokenizer.py` | llama.cpp's `gemma4` BPE: spaces as `▁`, pieces cut only at newline runs, ranked merges, `<0xXX>` byte fallback, special tokens matched longest first, `<eos>`/`<turn|>`/`<|tool_response>` treated as control tokens. Exports `vocab.json`, `merges.json` (the merges contain newlines), `token_type.json`, `tokenizer.json`, `chat_template.jinja` from the GGUF header. |
+| Template | `terminal/serve/gemma4_dialect.py`, `frontend.py` | The GGUF's own template in serve's sandboxed Jinja. Serve wraps tools in the OpenAI form, gives calls and results matching ids, always sets `enable_thinking`, writes `<bos>`, and adds `<|turn>model\n` after a prompt that ends in `<turn|>\n` (llama.cpp's rule). |
+| Reply | `terminal/serve/gemma4_dialect.py` | `<|channel>thought…<channel|>` becomes reasoning; `<|tool_call>call:NAME{k:v}<tool_call|>` becomes serve's tool-call form, streamed. After a tool result with thinking on, the prompt ends inside the thought channel and the parser starts there. |
+| Kind | `terminal/serve/gemma4_kind.py` | `strata-gemma4` with the config's arguments and `--batch N` for `parallel`; refuses `logprobs` and `logit_bias` with a 400. |
+| Terminal | `terminal/strata_control/gemma4_family.py`, `models.py`, `strata_cli/launch/*` | `strata launch --model-path <file>.gguf` recognises the file, plans one card (estimate), writes the tokenizer and the run config, and starts `strata-gemma4` (`STRATA_GEMMA4_ENGINE`, `--engine-path` or the PATH). Text only, no drafter. |
+
+Checked against llama.cpp b12843 on the same file (gemma-p100, 2026-12-11):
+
+- Tokenizer: 977 + 6,380 strings (529K characters, 481K tokens per mode), with and without special tokens: 0 mismatches. Every one of the 261,888 non-byte tokens decodes to llama.cpp's piece; byte tokens checked through `/tokenize` pieces.
+- Template: 28 requests (system + user, multi-turn, tools, tool results, parallel calls, text with calls, reasoning in history, content parts, thinking on and off): 27 identical prompts and token ids. The one difference is the default: llama-server thinks when a request names nothing, the template (and Strata) do not.
+- Replies: 5 greedy replies captured from llama.cpp on Strata's prompts (`terminal/serve/fixtures/gemma4_streams.json`) parse to the expected text, reasoning and calls.
+
+What the engine must do beyond strata-q36's protocol: stop on all three end tokens (`<eos>` 1, `<turn|>` 106, `<|tool_response>` 50) and report `stop`; take the prompt's `<bos>` (id 2) as given, without adding another; take `--batch N` (serve's `parallel`) and the `--kv` words fp32/fp16/fp8/fp4 (serve writes fp16 by default).

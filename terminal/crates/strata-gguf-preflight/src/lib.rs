@@ -13,6 +13,10 @@ pub const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_METADATA_KEYS: u64 = 4096;
 pub const MAX_STRING_BYTES: u64 = 1024 * 1024;
 pub const MAX_ARRAY_ITEMS: u64 = 500_000;
+/// The merge list is the one array a model ships with more items than that (Gemma 4: 514,906); only this key gets the larger bound,
+/// MAX_HEADER_BYTES still caps the whole header (the same rule as strata_control/gguf_preflight.py).
+pub const MAX_MERGES_ITEMS: u64 = 1_048_576;
+pub const MERGES_KEY: &str = "tokenizer.ggml.merges";
 pub const MAX_TENSORS: u64 = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,13 +268,14 @@ impl<R: Read + Seek> BoundedReader<R> {
         kind: u32,
         capture_str: bool,
         capture_uint: bool,
+        limit: u64,
     ) -> Result<MetaValue, PreflightError> {
         match kind {
             8 => Ok(MetaValue::String(self.string(capture_str)?)),
             9 => {
                 let elem_type = self.u32()?;
                 let count = self.u64()?;
-                if count > MAX_ARRAY_ITEMS {
+                if count > limit {
                     return Err(PreflightError::new(
                         "GGUF metadata array exceeds the inspection limit",
                     ));
@@ -396,7 +401,8 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
             ));
         }
         let is_alignment = key == "general.alignment";
-        let val = reader.skip_or_capture_value(value_type, is_capture_str, is_alignment)?;
+        let limit = if key == MERGES_KEY { MAX_MERGES_ITEMS } else { MAX_ARRAY_ITEMS };
+        let val = reader.skip_or_capture_value(value_type, is_capture_str, is_alignment, limit)?;
         match key.as_str() {
             "general.architecture" => {
                 if let MetaValue::String(s) = val {

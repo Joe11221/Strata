@@ -336,7 +336,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         # AngelSlim's Hy4-Flash GGUF builds are downloaded by the app (Models) or by setup.py; `strata launch` starts files that are already here
         raise ValueError(f"{hy4_gguf.canonical(a.model)} is a Hy4-Flash GGUF build: download it in the app (Models), or give its first file with "
                          f"--family hy4-flash --model-path <folder or {hy4_gguf.first_shard_name(hy4_gguf.canonical(a.model))}>. " + hy4_gguf.ENGINE_NOTE)
-    if a.model:
+    if a.model and a.family == S.GEMMA4_FAMILY:                      # Gemma 4: a local-file family, not in the model list (strata_control/gemma4_family.py)
+        from strata_control import gemma4_family
+        if str(a.model).upper() != gemma4_family.MODEL:
+            raise ValueError(f"{gemma4_family.TITLE} runs as {gemma4_family.MODEL} (from your own .gguf file, --model-path), not {a.model}.")
+        s.family, s.model = gemma4_family.FAMILY, gemma4_family.MODEL
+        s.custom_id = s.custom_label = None
+    elif a.model:
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
         from strata_cli.launch import custom
@@ -355,10 +361,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family == "hy4-flash"):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
+    elif a.family and (s.model or a.family in ("hy4-flash", S.GEMMA4_FAMILY)):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
+        if S.is_gemma4(s) and not s.model:
+            from strata_control import gemma4_family
+            s.model = gemma4_family.MODEL
     if a.data_dir:
         from strata_control import folders
         found = folders.problem(a.data_dir)
@@ -510,6 +519,33 @@ def _broken_nvidia_note(comp) -> str | None:
             "(it is remembered), or repair the NVIDIA driver.")
 
 
+def gemma4_defaults(s: S.LaunchSettings, comp) -> list[S.Notice]:
+    """Gemma 4 26B-A4B (strata_control/gemma4_family.py): text only, no drafter, its own --kv words, and a context that fits the main card by the
+    family's memory estimate.  A context or format the person named is kept and said when it does not fit (recommend, never force)."""
+    from strata_control import gemma4_family
+    notices: list[S.Notice] = []
+    if s.vision not in (None, "off", "no"):
+        notices.append(S.Notice("warn", f"{gemma4_family.TITLE} reads text only here, so pictures are off.", ""))
+    s.vision = "off"
+    if s.kv and s.kv not in S.GEMMA4_KV:
+        notices.append(S.Notice("error", f"--kv {s.kv} has no counterpart in the {gemma4_family.TITLE} engine.", "Use fp16 (the default), int8 or q4_0."))
+    kv = S.GEMMA4_KV.get(s.kv or "", gemma4_family.DEFAULT_KV)
+    vram = comp.main_vram_gb or None
+    parallel = int(s.parallel) if isinstance(s.parallel, int) and s.parallel > 0 else 1
+    if s.context is None:
+        s.context = gemma4_family.default_context(vram, parallel, kv)
+    f = gemma4_family.fit(vram, s.context, parallel, kv)
+    if f["fits"] is False:
+        bigger = f["largest_context"]
+        notices.append(S.Notice("warn", f"{gemma4_family.TITLE} with {S.context_label(s.context)} context {f['words']}.",
+                                f"{S.context_label(bigger)} is the largest that fits (estimate)." if bigger else
+                                f"The weights alone are {gemma4_family.WEIGHTS_GIB} GiB: it needs a card with about {gemma4_family.WEIGHTS_GIB + gemma4_family.OVERHEAD_GIB + 0.5:.0f} GiB "
+                                "or more (a 16 GB card fits it with 64K context, estimate)."))
+    if s.context and s.context > gemma4_family.SHAPE["context_max"]:
+        notices.append(S.Notice("warn", f"{S.context_label(s.context)} is more than the model was trained on (256K).", ""))
+    return notices
+
+
 def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list[S.Notice]]:
     """Fill what was left open with the recommendation for this computer, and collect warnings (never errors for a bad fit)."""
     notices: list[S.Notice] = []
@@ -552,7 +588,9 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     broken = _broken_nvidia_note(comp)
     if broken:
         notices.append(S.Notice("warn", broken, ""))
-    if s.family and s.model:
+    if S.is_gemma4(s):
+        notices += gemma4_defaults(s, comp)
+    if s.family and s.model and not S.is_gemma4(s):
         if s.family == "inkling-2-mini" and s.model:
             if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
                 dc = catalog.inkling_context(str(s.model), hw)
@@ -1149,6 +1187,12 @@ def run_launch(a: argparse.Namespace) -> int:
                 line = roles_line(s, catalog)
                 if line:
                     _say(f"  cards     {line}")
+                if plan.get("gemma4"):
+                    g4 = plan["gemma4"]
+                    _say(f"  memory    {g4['fit']['words']}: weights {g4['fit']['weights_gib']} GiB, K/V {g4['fit']['kv_gib']['total']} GiB ({g4['fit']['kv']}), "
+                         f"engine buffers {g4['fit']['overhead_gib']} GiB")
+                    _say(f"  engine    {g4['engine'] or 'strata-gemma4 is not on this computer yet (set STRATA_GEMMA4_ENGINE or --engine-path to the program)'}")
+                    _say(f"  thinking  {g4['thinking']} for requests that name none (--thinking on|off)")
                 if plan.get("hy4_flash_runtime"):
                     enabled = [k.removeprefix("STRATA_HY4_FLASH_") for k, v in plan["hy4_flash_runtime"].items() if v == "1"]
                     _say("  hy4-flash " + (", ".join(enabled) if enabled else "legacy execution"))
