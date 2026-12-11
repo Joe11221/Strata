@@ -19,6 +19,10 @@ MAX_HEADER_BYTES = 64 * 1024 * 1024
 MAX_METADATA_KEYS = 4096
 MAX_STRING_BYTES = 1024 * 1024
 MAX_ARRAY_ITEMS = 500_000
+#: the merge list is the one array a model ships with more items than that: Gemma 4's has 514,906 (vocabulary 262,144).  Only this key gets the
+#: larger bound; MAX_HEADER_BYTES still caps the whole header
+MAX_MERGES_ITEMS = 1_048_576
+MERGES_KEY = "tokenizer.ggml.merges"
 MAX_TENSORS = 100_000
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}
@@ -63,12 +67,12 @@ class _Reader:
         except UnicodeError:
             raise ProfileError("GGUF metadata has invalid UTF-8", 5) from None
 
-    def value(self, kind: int, *, capture: bool = False) -> object:
+    def value(self, kind: int, *, capture: bool = False, limit: int = MAX_ARRAY_ITEMS) -> object:
         if kind == 8:
             return self.string(capture=capture)
         if kind == 9:
             element_type, count = self.u32(), self.u64()
-            if count > MAX_ARRAY_ITEMS:
+            if count > limit:
                 raise ProfileError("GGUF metadata array exceeds the inspection limit", 5)
             if element_type == 8:
                 for _ in range(count):
@@ -120,7 +124,7 @@ def general_name(path: Path) -> str | None:
                 if key == "general.name":
                     value = reader.value(kind, capture=True)
                     return value if isinstance(value, str) else None
-                reader.value(kind)
+                reader.value(kind, limit=MAX_MERGES_ITEMS if key == MERGES_KEY else MAX_ARRAY_ITEMS)
     except (ProfileError, OSError, struct.error):
         return None
     return None
@@ -145,9 +149,8 @@ def tensor_types(path: Path) -> dict[str, int]:
             if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
                 raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
             for _ in range(keys):
-                if reader.string() is not None:                # (skipped)
-                    pass
-                reader.value(reader.u32())
+                key = reader.string(capture=True)
+                reader.value(reader.u32(), limit=MAX_MERGES_ITEMS if key == MERGES_KEY else MAX_ARRAY_ITEMS)
             out: dict[str, int] = {}
             for _ in range(tensors):
                 name = reader.string(capture=True)
@@ -232,7 +235,7 @@ def inspect_metadata(path: Path) -> dict:
                 if key in CAPTURE_STRINGS and value_type != 8:
                     raise ProfileError("GGUF architecture or tokenizer model is not a string", 5)
                 value = reader.value(value_type, capture=key in CAPTURE_STRINGS or
-                                     key == "general.alignment")
+                                     key == "general.alignment", limit=MAX_MERGES_ITEMS if key == MERGES_KEY else MAX_ARRAY_ITEMS)
                 if key in CAPTURE_STRINGS:
                     found[key] = value
                 elif key in PRESENCE_KEYS:
