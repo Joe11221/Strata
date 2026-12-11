@@ -1474,7 +1474,7 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
 std::vector<int32_t> parse_ids(const char* s) {
     std::vector<int32_t> v;
     while (*s) {
-        while (*s == ',' || *s == ' ') ++s;
+        while (*s == ',' || *s == ' ' || *s == '\n' || *s == '\r') ++s;
         if (!*s) break;
         char* e = nullptr;
         const long x = std::strtol(s, &e, 10);
@@ -1587,7 +1587,9 @@ struct Serve {
     /// The length a request can resume session ss at: the whole held run when it is a prefix of the prompt (shorter
     /// than it), else - the ring has moved on past the divergence - the newest checkpoint at or below it, else, when the
     /// divergence is within the ring's spare cells of the end, the divergence itself; 0 otherwise.
+    bool no_reuse = std::getenv("STRATA_G4_NO_REUSE") != nullptr;   // tests: every request reads its prompt afresh
     size_t resume_len(const Engine::Sess& ss, const std::vector<int32_t>& ids) const {
+        if (no_reuse) return 0;
         size_t L = 0;
         const size_t n = std::min(ss.live.size(), ids.size());
         while (L < n && ss.live[L] == ids[L]) ++L;
@@ -2023,6 +2025,18 @@ int strata::gemma4::run(int argc, char** argv) {
         std::fclose(tf);
         return 0;
     }
+    auto ids_arg = [](const std::string& v) -> std::string {   // "@path": the ids from a file (a 32K prompt is too long
+        if (v.empty() || v[0] != '@') return v;                     // for one argument)
+        std::FILE* f = std::fopen(v.c_str() + 1, "rb");
+        if (!f) { std::fprintf(stderr, "strata-gemma4: cannot open %s\n", v.c_str() + 1); std::exit(2); }
+        std::string s;
+        char buf[65536];
+        for (size_t k; (k = std::fread(buf, 1, sizeof buf, f)) > 0;) s.append(buf, k);
+        std::fclose(f);
+        return s;
+    };
+    tokens = ids_arg(tokens);
+    force = ids_arg(force);
     const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
     if (prompt.empty()) { std::fprintf(stderr, "strata-gemma4: --tokens, --serve, --info or --bench-pp is required\n"); return 2; }
     if ((int64_t) prompt.size() + n_gen > ctx) { std::fprintf(stderr, "strata-gemma4: prompt + --n exceeds the context\n"); return 2; }
