@@ -78,6 +78,7 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--batch", type=int, default=0)
     ap.add_argument("--follow", default="", help="the new user turn's ids (comma list), already tokenized")
+    ap.add_argument("--kv-int8", action="store_true")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     rows = json.load(open(a.prompts, encoding="utf-8"))
@@ -85,7 +86,7 @@ def main() -> int:
     other = rows[(a.which + 1) % len(rows)]["ids"]
     follow = [int(x) for x in a.follow.split(",")] if a.follow else [107]   # the new user turn's text ids
     log = open((a.out or "/tmp/g4serve") + ".engine.log", "w")
-    cmd = [a.bin, "--model", a.model, "--max-context", str(a.ctx), "--serve"] + (["--batch", str(a.batch)] if a.batch else [])
+    cmd = [a.bin, "--model", a.model, "--max-context", str(a.ctx), "--serve"] + (["--batch", str(a.batch)] if a.batch else []) + (["--kv", "int8"] if a.kv_int8 else [])
     e = Engine(cmd, log)
     res = {"ready": e.ready()}
     print(res["ready"], flush=True)
