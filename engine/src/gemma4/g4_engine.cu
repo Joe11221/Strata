@@ -685,6 +685,10 @@ __global__ void k_gather_f32(const float* src, const int32_t* tok, int n, float*
     const float* s = src + (size_t) tok[r] * n;
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) r * n + i] = s[i];
 }
+__global__ void k_h2f(const __half* y, float* o, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) o[i] = __half2float(y[i]);
+}
 __global__ void k_to_f16(const float* x, __half* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half(x[i]);
@@ -1158,6 +1162,7 @@ struct Engine {
             CK(cudaDeviceSynchronize());
         }
         if (sgemm) wf32 = dalloc<float>(kWf32);
+        if (hgemm) y16 = dalloc<__half>(T * NQ);
         if (kvq) {
             gk16 = dalloc<__half>((size_t) ctx * m->hd_g);
             gv16 = dalloc<__half>((size_t) ctx * m->hd_g);
@@ -1236,9 +1241,24 @@ struct Engine {
     }
     // ---- prompt-path products: FP16 activations, the GGUF blocks dequantized
     void to16(const float* xin, int64_t n, __half* dst) { k_to_f16<<<grid1(n), 256, 0, st>>>(xin, dst, n); }
-    void gmm(const Mat& w, const __half* xin, float* out, int T) {
-        gemm.native(reinterpret_cast<const uint16_t*>(xin), w.type, w.d, out, T, w.n_out, w.n_in);
+    // STRATA_G4_HGEMM=1 (opt-in): a prompt's dense and expert products with FP16 sums (cuBLAS CUBLAS_COMPUTE_16F, twice
+    // the FP32-sum rate on a P100), the arithmetic llama.cpp's cuBLAS path takes for quantized weights on cards with fast
+    // FP16 (ggml-cuda.cu ggml_cuda_mul_mat_cublas); the attention keeps FP32 sums.  The result (FP16) is widened to FP32.
+    bool hgemm = std::getenv("STRATA_G4_HGEMM") && std::getenv("STRATA_G4_HGEMM")[0] == '1';
+    __half* y16 = nullptr;   // T x the widest product
+    void pg(int type, const void* W, int n_out, int n_in, const __half* x, float* out, int T) {
+        if (!hgemm) {
+            gemm.native(reinterpret_cast<const uint16_t*>(x), type, W, out, T, n_out, n_in);
+            return;
+        }
+        __half* wh = reinterpret_cast<__half*>(gemm.scratch());
+        strata::kernels::dequant_f16(type, W, 0, n_out, n_in, reinterpret_cast<uint16_t*>(wh), st);
+        const __half one = __float2half(1.0f), zero = __float2half(0.0f);
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, wh, CUDA_R_16F, n_in, x, CUDA_R_16F, n_in,
+                        &zero, y16, CUDA_R_16F, n_out, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT));
+        k_h2f<<<grid1((int64_t) T * n_out), 256, 0, st>>>(y16, out, (int64_t) T * n_out);
     }
+    void gmm(const Mat& w, const __half* xin, float* out, int T) { pg(w.type, w.d, w.n_out, w.n_in, xin, out, T); }
     // STRATA_G4_SGEMM=1: the prompt's products in FP32 - the GGUF blocks dequantized to FP32 (in row slices of at most
     // kWf32 values), the activations as they are (FP32), cublasSgemm (Pascal's fast GEMM: cuBLAS takes slow Maxwell
     // kernels for FP16 operands there, see prefill/gemm.cu's STRATA_DENSE_F32 note)
@@ -1532,10 +1552,10 @@ struct Engine {
                     sgmm(2, L.dn + (size_t) e * L.dn_bytes, N, FFE, egu, 2 * FFE, edn, c);
                 } else {
                     k_gather_f16<<<c, 256, 0, st>>>(h2, src_tok + off[e], N, ex16);
-                    gemm.native(reinterpret_cast<const uint16_t*>(ex16), 2, L.gu + (size_t) e * L.gu_bytes, egu, c, 2 * FFE, N);
+                    pg(2, L.gu + (size_t) e * L.gu_bytes, 2 * FFE, N, ex16, egu, c);
                     k_geglu_f16<<<grid1((int64_t) c * FFE), 256, 0, st>>>(egu, egu + FFE, 2 * FFE, FFE, c, ea16);
                     tmark(kStGU);
-                    gemm.native(reinterpret_cast<const uint16_t*>(ea16), 2, L.dn + (size_t) e * L.dn_bytes, edn, c, N, FFE);
+                    pg(2, L.dn + (size_t) e * L.dn_bytes, N, FFE, ea16, edn, c);
                 }
                 k_acc_rows<<<c, 256, 0, st>>>(moe, edn, src_tok + off[e], ent_of + off[e], wts, N);
                 tmark(kStDown);
@@ -2229,9 +2249,10 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             const std::string v = a == "--kv" ? next() : a.substr(5);
             if (v == "fp16" || v == "f16" || v == "half") kvq = 0;
-            else if (v == "int8" || v == "q8" || v == "fp8") kvq = 1;   // opt-in: int8 codes, one scale per (KV head, cell)
-            else {
-                std::fprintf(stderr, "strata-gemma4: --kv takes fp16 (the default) or int8, not %s\n", v.c_str());
+            else if (v == "int8" || v == "fp8" || v == "q8" || v == "q8_0") kvq = 1;   // opt-in: int8 codes, a scale per 32 values
+            else {   // (fp32 and fp4, which strata-q36 also takes, are refused rather than mapped to another width)
+                std::fprintf(stderr, "strata-gemma4: --kv %s is not a K / V width of this engine: it takes fp16 (also f16, half; "
+                             "the default) or int8 (also fp8, q8, q8_0)\n", v.c_str());
                 return 2;
             }
         } else if (serve_mode && a.rfind("--", 0) == 0) {
