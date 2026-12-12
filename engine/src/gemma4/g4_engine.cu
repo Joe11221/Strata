@@ -4125,12 +4125,59 @@ int strata::gemma4::run(int argc, char** argv) {
         if (dev_b < 0 || dev_b >= nd || dev_b == dev_a) { std::fprintf(stderr, "strata-gemma4: the second card %d is not another CUDA device\n", dev_b); return 2; }
         const CardTime ta = calibrate(dev_a), tb = calibrate(dev_b);
         const int n = m.n_layer;
-        const int kd = std::max(2, std::min(n - 2, (int) std::lround(n * tb.dec / (ta.dec + tb.dec)) - 1));   // (A also runs the head: one layer less)
-        const int kp = std::max(2, std::min(n - 2, (int) std::lround(n * tb.pp / (ta.pp + tb.pp))));
-        const double f = std::max(0.05, std::min(0.95, 1.2 * ta.dec / (ta.dec + tb.dec)));   // (two P100s: 0.6, as measured)
-        std::fprintf(stderr, "strata-gemma4: cards measured: A %s (sm_%d) decode %.3f ms, prompt %.2f ms; B %s (sm_%d) decode %.3f ms, prompt %.2f ms "
-                     "-> decode-balanced split %d, prompt-balanced split %d, peer share %.2f\n", ta.name.c_str(), ta.cc, ta.dec, ta.pp,
-                     tb.name.c_str(), tb.cc, tb.dec, tb.pp, kd, kp, f);
+        // each card's room for experts (decision 42: auto respects memory): its free VRAM now (A holds its dense weights
+        // already; B will hold its own copy) less the engine's buffers for the chunk, the K/V of its layers for every
+        // session, and --vram-reserve-mib
+        const double GiB = (double) (1ull << 30);
+        size_t fa = 0, fb = 0, t0 = 0;
+        CK(cudaMemGetInfo(&fa, &t0));
+        {
+            Engine::OnDev on(dev_b);
+            CK(cudaMemGetInfo(&fb, &t0));
+        }
+        uint64_t kg = 0, kr = 0;
+        kv_bytes(m, ctx, kg, kr, kvq != 0);
+        const double kv_g = (double) kg / m.n_global * n_sess, kv_s = (double) kr / (n - m.n_global) * n_sess;
+        auto kv_of = [&](int l0, int l1) {
+            double b = 0;
+            for (int l = l0; l < l1; ++l) b += m.layers[(size_t) l].global ? kv_g : kv_s;
+            return b;
+        };
+        const double bufs = (0.5 + (double) (std::max(chunk, 512) - 512) / 1024.0 * 0.24) * GiB, res = (double) vram_reserve_mib * 1048576.0;
+        const double per = (double) m.exp_bytes / n;   // one layer's experts
+        // the layer split: K among those whose layers' experts both cards hold, the step the slower card sets shortest (decode:
+        // A also runs the head, about a layer; prompt: the chunk's layers); none fits: the K that keeps the most experts in VRAM
+        auto room_a = [&](int K) { return (double) fa - bufs - kv_of(0, K) - res; };
+        auto room_b = [&](int K) { return (double) fb - (double) m.dev_bytes - bufs - kv_of(K, n) - res; };
+        auto cost = [&](int K, int mode) {
+            return mode == 2 ? std::max(K * ta.pp, (n - K) * tb.pp) : std::max((K + 1) * ta.dec, (n - K) * tb.dec);
+        };
+        auto pick = [&](int mode, bool& fit) {
+            int best = -1;
+            for (int K = 2; K <= n - 2; ++K)
+                if (room_a(K) >= K * per && room_b(K) >= (n - K) * per && (best < 0 || cost(K, mode) < cost(best, mode))) best = K;
+            fit = best >= 0;
+            if (fit) return best;
+            double br = -1;
+            for (int K = 2; K <= n - 2; ++K) {
+                const double r = std::min((double) K, std::max(0.0, room_a(K) / per)) + std::min((double) (n - K), std::max(0.0, room_b(K) / per));
+                if (r > br + 1e-9 || (std::fabs(r - br) <= 1e-9 && cost(K, mode) < cost(best, mode))) { br = r; best = K; }
+            }
+            return best;
+        };
+        bool fit_d = false, fit_p = false;
+        const int kd = pick(1, fit_d), kp = pick(2, fit_p);
+        // the peer tier: B's share by time (two P100s: 0.6, as measured), within what each card holds
+        const double tot = (double) m.exp_bytes;
+        const double ra = (double) fa - bufs - kv_of(0, n) - (double) chunk * m.Kx * m.N * 4 - res, rb = (double) fb - 0.3 * GiB - res;
+        const double f_lo = std::max(0.0, 1.0 - ra / tot), f_hi = std::min(1.0, rb / tot);
+        const double f_t = std::max(0.05, std::min(0.95, 1.2 * ta.dec / (ta.dec + tb.dec)));
+        const double f = f_lo > f_hi ? f_hi : std::max(f_lo, std::min(f_hi, f_t));
+        std::fprintf(stderr, "strata-gemma4: cards measured: A %s (sm_%d) decode %.3f ms, prompt %.2f ms, %.2f GiB free; B %s (sm_%d) decode %.3f ms, "
+                     "prompt %.2f ms, %.2f GiB free -> split %d (decode-balanced%s), %d (prompt-balanced%s); peer share %.2f (by time %.2f, B holds "
+                     "%.2f-%.2f%s)\n", ta.name.c_str(), ta.cc, ta.dec, ta.pp, (double) fa / GiB, tb.name.c_str(), tb.cc, tb.dec, tb.pp, (double) fb / GiB,
+                     kd, fit_d ? ", every card's experts in its VRAM" : "; no split keeps every expert in VRAM: the one that keeps the most",
+                     kp, fit_p ? ", all in VRAM" : ", the most in VRAM", f, f_t, f_lo, f_hi, f_lo > f_hi ? ": not every expert fits" : "");
         if (split_auto) split_k = split_auto == 2 ? kp : kd;
         if (peer_auto) peer_split = f;
     }
