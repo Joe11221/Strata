@@ -77,7 +77,7 @@ RUN set -e; \
     mkdir -p /stage /engine /shapes /gemma4; \
     if [ "$BUILD_GEMMA4" = "1" ]; then \
       cp build/strata-gemma4 /gemma4/; \
-      cp terminal/data/gemma4-26b-a4b-expert-profile.strp terminal/data/gemma4-26b-a4b-expert-profile.json /gemma4/; \
+      cp terminal/data/gemma4-26b-a4b-expert-profile.strp terminal/data/gemma4-26b-a4b-expert-profile.strp.json /gemma4/; \
       python3 tools/packaging/collect_libs.py --binary build/strata-gemma4 --search /usr/local/cuda/lib64 --out /gemma4 --also 'libcublasLt.so*'; \
     fi; \
     cp build/strata /stage/; \
