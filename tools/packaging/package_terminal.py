@@ -115,6 +115,7 @@ TOOLS_SUBSET = (
     "strata_tokenizer.py",
     "gguf_reader.py",
     "dflash2_pack.py",     # the DFlash2 drafter: strata_control/drafting_fetch.py packs the download with it (numpy only)
+    "gemma4_tokenizer.py", # Gemma 4 (docs/GEMMA4.md): strata_control/gemma4_family.py writes the tokenizer folder with it, serve/server.py reads it
 )
 
 #: What `strata launch` and the desktop app's installer need on top of the read-only terminal: the model catalog and GPU probe
