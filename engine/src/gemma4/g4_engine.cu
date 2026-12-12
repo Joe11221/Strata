@@ -1343,6 +1343,89 @@ struct Engine {
     struct GBlocks { std::vector<uint16_t*> k, v; };
     std::vector<std::vector<GBlocks>> gram;   // [session][layer] (global layers)
     std::vector<int64_t> gring_end;           // [session]: the ring holds the cells before this position
+    std::vector<std::pair<uint16_t*, uint16_t*>> free_blk;   // RAM blocks no session holds (reused before new ones)
+    // ---- --kv-park M (with --kv-resident): up to M idle conversations kept in RAM.  A conversation's VRAM state is its
+    // sliding rings (its global ring is rebuilt from RAM), so parking copies the rings to pinned RAM and keeps its RAM
+    // blocks, tokens, position and checkpoints; unparking puts them back into a slot.
+    struct Parked {
+        std::vector<int32_t> live;
+        int64_t pos = 0;
+        void* ring = nullptr;                 // pinned: the sliding rings
+        std::vector<GBlocks> gram;            // [layer]
+        std::vector<Ckpt> ck;
+        std::vector<void*> ck_host;
+        uint64_t used = 0;
+    };
+    std::vector<Parked> parked;
+    int park_max = 0;
+    long long parks = 0, unparks = 0, park_drops = 0;
+    double park_ms = 0;
+    void park_free(Parked& p) {   // its RAM blocks to the free pool, its pinned buffers released
+        for (GBlocks& gb : p.gram)
+            for (size_t i = 0; i < gb.k.size(); ++i) free_blk.push_back({gb.k[i], gb.v[i]});
+        if (p.ring) cudaFreeHost(p.ring);
+        for (void* h : p.ck_host)
+            if (h) cudaFreeHost(h);
+        p = Parked{};
+    }
+    /// Slot s's conversation into the parked list (the least recently used one dropped when full); the slot is empty after.
+    void park(int s) {
+        Sess& ss = sess[(size_t) s];
+        if (ss.live.empty() || park_max <= 0) return;
+        const auto t0 = Clock::now();
+        CK(cudaStreamSynchronize(st));
+        if ((int) parked.size() >= park_max) {
+            size_t lru = 0;
+            for (size_t i = 1; i < parked.size(); ++i)
+                if (parked[i].used < parked[lru].used) lru = i;
+            park_free(parked[lru]);
+            parked.erase(parked.begin() + (long) lru);
+            ++park_drops;
+        }
+        Parked p;
+        if (cudaMallocHost(&p.ring, ss.ring_bytes) != cudaSuccess) { (void) cudaGetLastError(); return; }
+        CK(cudaMemcpy(p.ring, ss.ring, ss.ring_bytes, cudaMemcpyDeviceToHost));
+        p.live = std::move(ss.live);
+        p.pos = ss.pos;
+        p.gram = std::move(gram[(size_t) s]);
+        gram[(size_t) s].assign((size_t) m->n_layer, GBlocks{});
+        p.ck = std::move(ss.ck);
+        p.ck_host = std::move(ss.ck_host);
+        p.used = ss.used;
+        parked.push_back(std::move(p));
+        ss.live.clear();
+        ss.ck.clear();
+        ss.ck_host.clear();
+        ss.pos = 0;
+        if (s == cur) pos = 0;
+        gring_end[(size_t) s] = -1;
+        ++parks;
+        park_ms += ms_since(t0);
+    }
+    /// Parked conversation i into slot s (empty: park it first): rings, blocks, tokens, position and checkpoints back.
+    void unpark(int i, int s) {
+        Sess& ss = sess[(size_t) s];
+        const auto t0 = Clock::now();
+        Parked p = std::move(parked[(size_t) i]);
+        parked.erase(parked.begin() + i);
+        for (GBlocks& gb : gram[(size_t) s])   // (the slot's own blocks, if any, to the pool)
+            for (size_t k = 0; k < gb.k.size(); ++k) free_blk.push_back({gb.k[k], gb.v[k]});
+        for (void* h : ss.ck_host)
+            if (h) cudaFreeHost(h);
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(ss.ring, p.ring, ss.ring_bytes, cudaMemcpyHostToDevice));
+        cudaFreeHost(p.ring);
+        gram[(size_t) s] = std::move(p.gram);
+        ss.live = std::move(p.live);
+        ss.pos = p.pos;
+        ss.ck = std::move(p.ck);
+        ss.ck_host = std::move(p.ck_host);
+        ss.used = ++use_clock;
+        if (s == cur) pos = ss.pos;
+        gring_end[(size_t) s] = -1;   // (rebuilt from RAM at its next step)
+        ++unparks;
+        park_ms += ms_since(t0);
+    }
     __half *stK = nullptr, *stV = nullptr, *newK = nullptr, *newV = nullptr;
     float *h_q = nullptr, *h_cp = nullptr, *d_cp = nullptr;   // the query rows on the host; the CPU's partials (acc, m, l)
     cudaEvent_t ev_q = nullptr;
@@ -1365,6 +1448,12 @@ struct Engine {
             if (!global_l(l) || !in_layers(l)) continue;
             GBlocks& gb = gram[(size_t) s][(size_t) l];
             while ((int64_t) gb.k.size() * kBS < upto) {
+                if (!free_blk.empty()) {   // (a dropped parked conversation's blocks first)
+                    gb.k.push_back(free_blk.back().first);
+                    gb.v.push_back(free_blk.back().second);
+                    free_blk.pop_back();
+                    continue;
+                }
                 const auto t0 = Clock::now();
                 void *k = nullptr, *v = nullptr;
                 if (cudaHostAlloc(&k, one, cudaHostAllocPortable) != cudaSuccess || cudaHostAlloc(&v, one, cudaHostAllocPortable) != cudaSuccess) {
@@ -3314,6 +3403,25 @@ struct Serve {
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
         stop.store(false);
         const int s = adm ? slot : pick_session(ids);
+        if (E.park_max > 0) {   // --kv-park: a parked conversation that fits the request better comes back; one being replaced is parked
+            const Engine::Sess& cs = E.sess[(size_t) s];
+            const size_t here = resume_len(cs, ids);
+            int bp = -1;
+            size_t bl = here;
+            for (size_t i = 0; i < E.parked.size(); ++i) {
+                const std::vector<int32_t>& pl2 = E.parked[i].live;
+                size_t L = 0;
+                const size_t n = std::min(pl2.size(), ids.size());
+                while (L < n && pl2[L] == ids[L]) ++L;
+                if (L > bl + 256) { bl = L; bp = (int) i; }
+            }
+            if (bp >= 0) {
+                E.park(s);
+                E.unpark(bp, s);
+            } else if (cs.live.size() >= 512 && here < 64) {
+                E.park(s);
+            }
+        }
         Engine::Sess& ss = E.sess[(size_t) s];
         size_t reuse = resume_len(ss, ids);
         E.select(s);
@@ -3749,6 +3857,7 @@ int strata::gemma4::run(int argc, char** argv) {
     int split_k = 0, split_dev = 1;   // Phase 4, --layer-split K [--split-device D]: layers [K, n_layer) on card D
     bool pool_req = false;            // Phase 1c, --expert-pool on: the experts in RAM on the CPU pool (opt-in)
     int kv_res = 0;                   // Phase 3, --kv-resident N: the global layers' newest N cells in VRAM, the rest on the CPU
+    int kv_park = 0;                  // Phase 3, --kv-park M: up to M idle conversations parked in RAM (with --kv-resident)
     int pool_workers = 4;             // --pool-workers N: CPU threads in all (the host thread one of them)
     double pcie_frac = 0.0;           // --pcie-frac F: that share of the experts in RAM read by the GPU instead
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
@@ -3796,6 +3905,7 @@ int strata::gemma4::run(int argc, char** argv) {
             else { std::fprintf(stderr, "strata-gemma4: --expert-pool takes on or off, not %s\n", v.c_str()); return 2; }
         }
         else if (a == "--kv-resident") kv_res = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--kv-park") kv_park = std::max(0, std::atoi(next().c_str()));
         else if (a == "--pool-workers") pool_workers = std::max(1, std::atoi(next().c_str()));
         else if (a == "--pcie-frac") pcie_frac = std::min(1.0, std::max(0.0, std::atof(next().c_str())));
         else if (a == "--split-device") split_dev = std::atoi(next().c_str());
@@ -3910,7 +4020,12 @@ int strata::gemma4::run(int argc, char** argv) {
             return 2;
         }
         E.kv_res = kv_res;
+        E.park_max = kv_park;
         E.use_graph = false;   // (host work in every global layer)
+    }
+    if (kv_park > 0 && kv_res == 0) {
+        std::fprintf(stderr, "strata-gemma4: --kv-park needs --kv-resident (a conversation's global K/V must already be in RAM)\n");
+        return 2;
     }
     if (pool_req) {
 #if !defined(STRATA_G4_CPU_POOL)
