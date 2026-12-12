@@ -4387,6 +4387,7 @@ int strata::gemma4::run(int argc, char** argv) {
         int idx = 0;
         // STRATA_G4_TOKEN_TIMES=F: each decode step's wall time (ms, from one pick to the next), one per line
         std::FILE* tt = std::getenv("STRATA_G4_TOKEN_TIMES") ? std::fopen(std::getenv("STRATA_G4_TOKEN_TIMES"), "w") : nullptr;
+        if (tt) std::setvbuf(tt, nullptr, _IOLBF, 0);   // (a line a step: a watcher sees the decode as it runs)
         Clock::time_point t_last = Clock::now();
         for (int ch = std::fgetc(tf);; ch = std::fgetc(tf)) {
             if (ch != '\n' && ch != EOF) { line += (char) ch; continue; }
