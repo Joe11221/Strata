@@ -627,7 +627,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # only, so `strata` and every other engine read a gemma4 file exactly as before.  CUDA only (its kernels are its own).
   option(STRATA_BUILD_GEMMA4 "Build strata-gemma4: the Gemma 4 26B-A4B GGUF engine (CUDA, in development)" OFF)
   if(STRATA_BUILD_GEMMA4 AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
-    add_library(strata_gemma4 STATIC src/gemma4/g4_engine.cu)
+    add_library(strata_gemma4 STATIC src/gemma4/g4_engine.cu src/gemma4/g4_cpu_attn.cpp)
     target_include_directories(strata_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
     target_compile_definitions(strata_gemma4 PRIVATE STRATA_GEMMA4=1)
     target_link_libraries(strata_gemma4 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})

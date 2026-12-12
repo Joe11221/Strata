@@ -28,6 +28,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/qwen35/sampling.hpp"
+#include "g4_cpu_attn.hpp"
 #if defined(STRATA_G4_CPU_POOL)
 #include "strata/kernels/cpu/pool.hpp"
 #endif
@@ -380,6 +381,35 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
             const float w = expf(pm[base + c] - M);
             num += w * pacc[(base + c) * HD + d];
             den += w * pl[base + c];
+        }
+        out[(size_t) row * HD + d] = num / den;
+    }
+}
+
+/// --kv-resident: the ring's chunks (the window's last `win` cells, as k_attn_merge) and, when the row's position reaches
+/// past the window, the CPU's partial over the cells before it (cacc [row][HD], cm / cl [row]).  grid (T H), block 256.
+__global__ void k_attn_merge2(const float* pacc, const float* pm, const float* pl, int H, int HD, const int32_t* pos0,
+                              int win, int C, int nchunk, const float* cacc, const float* cm, const float* cl, float* out,
+                              RowSel rs) {
+    const int row = blockIdx.x, t = row / H;
+    const int pos = rs.pos ? rs.pos[t] : *pos0 + t;
+    const int lo = max(0, pos - win + 1);
+    const int nv = (pos - lo + 1 + C - 1) / C;
+    const size_t base = (size_t) row * nchunk;
+    float M = -INFINITY;
+    for (int c = 0; c < nv; ++c) M = fmaxf(M, pm[base + c]);
+    if (lo > 0) M = fmaxf(M, cm[row]);
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        float num = 0.f, den = 0.f;
+        for (int c = 0; c < nv; ++c) {
+            const float w = expf(pm[base + c] - M);
+            num += w * pacc[(base + c) * HD + d];
+            den += w * pl[base + c];
+        }
+        if (lo > 0) {
+            const float w = expf(cm[row] - M);
+            num += w * cacc[(size_t) row * HD + d];
+            den += w * cl[row];
         }
         out[(size_t) row * HD + d] = num / den;
     }
@@ -1301,6 +1331,171 @@ struct Engine {
         stg.th.join();
     }
     bool in_layers(int l) const { return l >= l0 && l < (l1 < 0 ? m->n_layer : l1); }
+    // ---- Phase 3, --kv-resident N (opt-in): each global layer keeps its newest N cells in a VRAM ring of Wg = N + 8 (the
+    // GPU attends over them as a sliding layer over its window), and every cell in pinned RAM blocks of kBS cells, which
+    // grow as the session does.  Decode: the CPU attends over the cells before the window (the query copied to the host)
+    // while the GPU attends over the ring; the CPU's partial joins the GPU's chunks in k_attn_merge2.  A prompt chunk: one
+    // KV head at a time, its cells from RAM and the chunk's new rows in a staging buffer, the prompt attention as before.
+    // New cells go to RAM (and the ring) after their step; a ring that does not end where a session continues is rebuilt
+    // from RAM.  The sliding layers' rings stay in VRAM.  Not bit-identical (the CPU's sums): measured by KL.
+    int kv_res = 0, Wg = 0, nchunk_r = 0;
+    static constexpr int kBS = 4096;
+    struct GBlocks { std::vector<uint16_t*> k, v; };
+    std::vector<std::vector<GBlocks>> gram;   // [session][layer] (global layers)
+    std::vector<int64_t> gring_end;           // [session]: the ring holds the cells before this position
+    __half *stK = nullptr, *stV = nullptr, *newK = nullptr, *newV = nullptr;
+    float *h_q = nullptr, *h_cp = nullptr, *d_cp = nullptr;   // the query rows on the host; the CPU's partials (acc, m, l)
+    cudaEvent_t ev_q = nullptr;
+    int64_t rpos[kGemmT] = {};
+    int rsess[kGemmT] = {};
+    std::vector<float> cscr;
+    long long res_cells = 0, res_calls = 0;
+    double res_ms = 0, res_wait = 0, res_alloc_ms = 0;
+    size_t res_ram = 0;
+    int res_threads = 0;
+#if defined(STRATA_G4_CPU_POOL)
+    strata::kernels::cpu::ExpertPool* res_pool = nullptr;   // (the expert pool's threads when it runs, else its own)
+    std::unique_ptr<strata::kernels::cpu::ExpertPool> res_own;
+#endif
+    bool global_l(int li) const { return m->layers[(size_t) li].global; }
+    /// Before a step: RAM blocks for every cell up to `upto` of session s.
+    void res_blocks(int s, int64_t upto) {
+        const size_t one = (size_t) m->hkv_g * kBS * m->hd_g * 2;
+        for (int l = 0; l < m->n_layer; ++l) {
+            if (!global_l(l) || !in_layers(l)) continue;
+            GBlocks& gb = gram[(size_t) s][(size_t) l];
+            while ((int64_t) gb.k.size() * kBS < upto) {
+                const auto t0 = Clock::now();
+                void *k = nullptr, *v = nullptr;
+                if (cudaHostAlloc(&k, one, cudaHostAllocPortable) != cudaSuccess || cudaHostAlloc(&v, one, cudaHostAllocPortable) != cudaSuccess) {
+                    std::fprintf(stderr, "strata-gemma4: --kv-resident: no pinned RAM for %zu more MiB\n", 2 * one >> 20);
+                    std::exit(1);
+                }
+                gb.k.push_back(static_cast<uint16_t*>(k));
+                gb.v.push_back(static_cast<uint16_t*>(v));
+                res_ram += 2 * one;
+                res_alloc_ms += ms_since(t0);
+            }
+        }
+    }
+    /// Cells [a, b) of session s, global layer l, head h: copied between RAM and a device row buffer (dev rows at
+    /// row(p) = dev + (p - a) * hd, or on the ring: dev + ((p % Wg)) * hd when ring) in either direction.
+    void res_copy(int s, int l, int h, int64_t a, int64_t b, __half* dev, bool ring, bool to_dev, bool isv) {
+        const int HD = m->hd_g;
+        GBlocks& gb = gram[(size_t) s][(size_t) l];
+        for (int64_t p = a; p < b;) {
+            const int64_t blk = p / kBS, off = p % kBS;
+            int64_t n = std::min<int64_t>(b - p, kBS - off);
+            if (ring) n = std::min<int64_t>(n, Wg - p % Wg);
+            uint16_t* hp = (isv ? gb.v : gb.k)[(size_t) blk] + ((size_t) h * kBS + (size_t) off) * HD;
+            __half* dp = dev + (size_t) (ring ? p % Wg : p - a) * HD;
+            CK(cudaMemcpyAsync(to_dev ? (void*) dp : (void*) hp, to_dev ? (const void*) hp : (const void*) dp, (size_t) n * HD * 2,
+                               to_dev ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, st));
+            p += n;
+        }
+    }
+    /// Session s continues at position p: its RAM blocks cover p + T, its rings hold the kv_res cells before p.
+    void res_prepare(int s, int64_t p, int T) {
+        res_blocks(s, p + T);
+        if (gring_end[(size_t) s] == p) return;
+        const int64_t a = std::max<int64_t>(0, p - kv_res);
+        for (int l = l0; l < l1; ++l) {
+            if (!global_l(l)) continue;
+            for (int h = 0; h < m->hkv_g; ++h) {
+                res_copy(s, l, h, a, p, sess[(size_t) s].kc[(size_t) l] + (size_t) h * Wg * m->hd_g, true, true, false);
+                res_copy(s, l, h, a, p, sess[(size_t) s].vc[(size_t) l] + (size_t) h * Wg * m->hd_g, true, true, true);
+            }
+        }
+        gring_end[(size_t) s] = p;
+    }
+    /// Decode, global layer li, after its prep: the CPU's partials over the cells before each row's window, into d_cp.
+    void res_cpu(int li, int T) {
+        const int H = m->H, HD = m->hd_g, HKV = m->hkv_g, G = H / HKV;
+        const auto t0 = Clock::now();
+        CK(cudaEventSynchronize(ev_q));
+        res_wait += ms_since(t0);
+        struct Task { int t, kvh; int64_t c0, c1; };
+        std::vector<Task> tasks;
+        constexpr int64_t kSplit = 2048;
+        for (int t = 0; t < T; ++t) {
+            const int64_t lo = std::max<int64_t>(0, rpos[t] - kv_res + 1);
+            for (int kvh = 0; kvh < HKV; ++kvh)
+                for (int64_t c = 0; c < lo; c += kSplit) tasks.push_back({t, kvh, c, std::min(lo, c + kSplit)});
+            res_cells += lo * HKV;
+        }
+        const size_t per = (size_t) G * HD + 2 * G;
+        if (cscr.size() < tasks.size() * per) cscr.resize(tasks.size() * per);
+        struct Ctx { Engine* e; const std::vector<Task>* tasks; int li; size_t per; } cx{this, &tasks, li, per};
+        auto run = [](void* p, int i) {
+            Ctx& c = *static_cast<Ctx*>(p);
+            const Task& k = (*c.tasks)[(size_t) i];
+            Engine& e = *c.e;
+            const GBlocks& gb = e.gram[(size_t) e.rsess[k.t]][(size_t) c.li];
+            strata::gemma4::CpuAttnRange r;
+            r.q = e.h_q + ((size_t) k.t * e.m->H + (size_t) k.kvh * (e.m->H / e.m->hkv_g)) * e.m->hd_g;
+            r.kblk = gb.k.data();
+            r.vblk = gb.v.data();
+            r.c0 = k.c0;
+            r.c1 = k.c1;
+            r.bs = kBS;
+            r.kvh = k.kvh;
+            r.hd = e.m->hd_g;
+            r.g = e.m->H / e.m->hkv_g;
+            float* o = e.cscr.data() + (size_t) i * c.per;
+            strata::gemma4::cpu_attn_partial(r, o, o + (size_t) r.g * r.hd, o + (size_t) r.g * r.hd + r.g);
+        };
+#if defined(STRATA_G4_CPU_POOL)
+        if (!tasks.empty()) res_pool->run_range((int) tasks.size(), run, &cx);
+#endif
+        // every (row, KV head): its tasks combined in order -> the row's heads' partials (m -inf where no cell)
+        float* acc = h_cp;
+        float* mm = h_cp + (size_t) T * H * HD;
+        float* ll = mm + (size_t) T * H;
+        for (int t = 0; t < T; ++t)
+            for (int kvh = 0; kvh < HKV; ++kvh) {
+                float* a = acc + ((size_t) t * H + (size_t) kvh * G) * HD;
+                float* m2 = mm + (size_t) t * H + (size_t) kvh * G;
+                float* l2 = ll + (size_t) t * H + (size_t) kvh * G;
+                for (int g = 0; g < G; ++g) { m2[g] = -INFINITY; l2[g] = 0.f; }
+                std::memset(a, 0, sizeof(float) * (size_t) G * HD);
+                for (size_t i = 0; i < tasks.size(); ++i)
+                    if (tasks[i].t == t && tasks[i].kvh == kvh) {
+                        const float* o = cscr.data() + i * per;
+                        strata::gemma4::cpu_attn_combine(G, HD, o, o + (size_t) G * HD, o + (size_t) G * HD + G, a, m2, l2);
+                    }
+            }
+        CK(cudaMemcpyAsync(d_cp, h_cp, (size_t) T * H * (HD + 2) * 4, cudaMemcpyHostToDevice, st));
+        ++res_calls;
+        res_ms += ms_since(t0);
+    }
+    /// After decode step's global layer li: each row's new cell (ring) to RAM.
+    void res_spill_rows(int li, int T) {
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < m->hkv_g; ++h) {
+                const int s = rsess[t];
+                res_copy(s, li, h, rpos[t], rpos[t] + 1, sess[(size_t) s].kc[(size_t) li] + (size_t) h * Wg * m->hd_g, true, false, false);
+                res_copy(s, li, h, rpos[t], rpos[t] + 1, sess[(size_t) s].vc[(size_t) li] + (size_t) h * Wg * m->hd_g, true, false, true);
+            }
+    }
+    /// After a prompt chunk's global layer li (T rows from p0, new cells in newK / newV): to RAM and to the ring.
+    void res_spill_chunk(int li, int T, int64_t p0) {
+        const int HD = m->hd_g;
+        for (int h = 0; h < m->hkv_g; ++h) {
+            __half* nk = newK + (size_t) h * tmax * HD;
+            __half* nv = newV + (size_t) h * tmax * HD;
+            res_copy(cur, li, h, p0, p0 + T, nk, false, false, false);
+            res_copy(cur, li, h, p0, p0 + T, nv, false, false, true);
+            const int64_t a = std::max<int64_t>(p0, p0 + T - Wg);
+            for (int64_t p = a; p < p0 + T;) {   // the chunk's last Wg rows into the ring
+                const int64_t n = std::min<int64_t>(p0 + T - p, Wg - p % Wg);
+                CK(cudaMemcpyAsync(sess[(size_t) cur].kc[(size_t) li] + ((size_t) h * Wg + (size_t) (p % Wg)) * HD, nk + (size_t) (p - p0) * HD,
+                                   (size_t) n * HD * 2, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(sess[(size_t) cur].vc[(size_t) li] + ((size_t) h * Wg + (size_t) (p % Wg)) * HD, nv + (size_t) (p - p0) * HD,
+                                   (size_t) n * HD * 2, cudaMemcpyDeviceToDevice, st));
+                p += n;
+            }
+        }
+    }
 #if defined(STRATA_G4_CPU_POOL)
     // ---- Phase 1c, --expert-pool on (opt-in): the experts in pinned RAM are split between the CPU pool (ggml-cpu's dot,
     // NativeFmt::act_fn 1 = GELU) and the GPU reading them from RAM (--pcie-frac F: that share, spread down the profile's
@@ -1574,6 +1769,10 @@ struct Engine {
         k16 = dalloc<__half>((size_t) m->hkv_s * stage_rows * m->hd_s);
         v16 = dalloc<__half>((size_t) m->hkv_s * stage_rows * m->hd_s);
         nchunk_g = (ctx + kChunkG - 1) / kChunkG;
+        if (kv_res > 0) {   // --kv-resident: the global layers' rings, their chunks and the CPU's slot
+            Wg = kv_res + kGemmT;
+            nchunk_r = (Wg + kChunkG - 1) / kChunkG + 1;
+        }
         nchunk_s = (m->swa + kChunkS - 1) / kChunkS;
         {
             // one region for two phases of a layer that never overlap: the attention (a prompt chunk's scores and FP16
@@ -1581,7 +1780,7 @@ struct Engine {
             // down rows and their FP16 inputs, or a decode batch's)
             auto al = [](size_t b) { return (b + 255) / 256 * 256; };
             const size_t FFE = (size_t) m->FFE;
-            const size_t prow = (size_t) kGemmT * m->H * std::max(nchunk_g, nchunk_s);
+            const size_t prow = (size_t) kGemmT * m->H * std::max({nchunk_g, nchunk_s, nchunk_r});
             const size_t dec_b = al(prow * m->hd_g * 4) + 2 * al(prow * 4);
             const int G = m->H / m->hkv_g;
             // the prompt attention's scores (fp32) and probabilities (fp16) for one KV head's query heads at a time:
@@ -1648,8 +1847,9 @@ struct Engine {
                 const Layer& L = m->layers[(size_t) l];
                 if (!in_layers(l)) {   // (--layer-split: the other card's layer)
                 } else if (L.global) {
-                    ss.kc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
-                    ss.vc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
+                    const size_t gc = kv_res > 0 ? (size_t) Wg : (size_t) ctx;   // (--kv-resident: the ring)
+                    ss.kc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, gc)));
+                    ss.vc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, gc)));
                 } else {
                     ss.kc[(size_t) l] = reinterpret_cast<__half*>(rb + off);
                     off += blk(L, (size_t) W);
@@ -1659,6 +1859,18 @@ struct Engine {
                 ktab[(size_t) l * n_sess + s] = ss.kc[(size_t) l];
                 vtab[(size_t) l * n_sess + s] = ss.vc[(size_t) l];
             }
+        }
+        if (kv_res > 0) {
+            gram.assign((size_t) n_sess, std::vector<GBlocks>((size_t) m->n_layer));
+            gring_end.assign((size_t) n_sess, 0);
+            stK = dalloc<__half>((size_t) ctx * m->hd_g);
+            stV = dalloc<__half>((size_t) ctx * m->hd_g);
+            newK = dalloc<__half>((size_t) m->hkv_g * tmax * m->hd_g);
+            newV = dalloc<__half>((size_t) m->hkv_g * tmax * m->hd_g);
+            CK(cudaMallocHost(&h_q, (size_t) kGemmT * m->H * m->hd_g * 4));
+            CK(cudaMallocHost(&h_cp, (size_t) kGemmT * m->H * (m->hd_g + 2) * 4));
+            d_cp = dalloc<float>((size_t) kGemmT * m->H * (m->hd_g + 2));
+            CK(cudaEventCreateWithFlags(&ev_q, cudaEventDisableTiming));
         }
         d_kc_tab = dalloc<__half*>(ktab.size());
         d_vc_tab = dalloc<__half*>(vtab.size());
@@ -1746,7 +1958,16 @@ struct Engine {
             const __half* kc = rows_mode ? nullptr : ss.kc[(size_t) li];
             const __half* vc = rows_mode ? nullptr : ss.vc[(size_t) li];
             const int ncell = L.global ? ctx : W;
-            if (L.global) {
+            if (L.global && kv_res > 0) {   // --kv-resident: the ring on the GPU, the cells before it on the CPU, merged
+                if (G != 8 || HD != 512) { std::fprintf(stderr, "strata-gemma4: global layer geometry\n"); std::exit(1); }
+                CK(cudaMemcpyAsync(h_q, q, (size_t) T * H * HD * 4, cudaMemcpyDeviceToHost, st));
+                CK(cudaEventRecord(ev_q, st));
+                k_attn_dec<512, 8, kChunkG, false><<<dim3(nchunk_r - 1, HKV, T), 256, 0, st>>>(q, kc, vc, Wg, H, HKV, pos0, kv_res,
+                                                                                                nchunk_r, pacc, pm, pl, rs);
+                res_cpu(li, T);
+                k_attn_merge2<<<T * H, 256, 0, st>>>(pacc, pm, pl, H, HD, pos0, kv_res, kChunkG, nchunk_r, d_cp,
+                                                     d_cp + (size_t) T * H * HD, d_cp + (size_t) T * H * HD + (size_t) T * H, att, rs);
+            } else if (L.global) {
                 const int nc = graph_mode || rows_mode ? nchunk_g : (int) std::min<int64_t>(nchunk_g, (p0 + T + kChunkG - 1) / kChunkG);
                 if (G != 8 || HD != 512) { std::fprintf(stderr, "strata-gemma4: global layer geometry\n"); std::exit(1); }
                 if (kvq) k_attn_dec<512, 8, kChunkG, true><<<dim3(nc, HKV, T), 256, 0, st>>>(q, kc, vc, ncell, H, HKV, pos0, 0, nchunk_g, pacc, pm, pl, rs);
@@ -1794,6 +2015,14 @@ struct Engine {
             // this head's operands
             const __half* Kh = Kb + (size_t) kvh * kstride;
             const __half* Vh = Vb + (size_t) kvh * kstride;
+            if (L.global && kv_res > 0) {   // --kv-resident: the head's cells before the chunk from RAM, then the chunk's rows
+                res_copy(cur, li, kvh, 0, p0, stK, false, true, false);
+                res_copy(cur, li, kvh, 0, p0, stV, false, true, true);
+                CK(cudaMemcpyAsync(stK + (size_t) p0 * HD, newK + (size_t) kvh * tmax * HD, (size_t) T * HD * 2, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(stV + (size_t) p0 * HD, newV + (size_t) kvh * tmax * HD, (size_t) T * HD * 2, cudaMemcpyDeviceToDevice, st));
+                Kh = stK;
+                Vh = stV;
+            }
             const size_t rows = L.global ? (size_t) HKV * ctx : (size_t) HKV * stage_rows;
             const size_t row0 = L.global ? (size_t) kvh * ctx : (size_t) kvh * stage_rows;
             if (att_f32 & 2) k_kv_rows<<<R, HD / 2, 0, st>>>(Kb, cache_q8, rows, row0, HD, nullptr, gkf);
@@ -1900,7 +2129,15 @@ struct Engine {
         int stage_lo = 0, stage_off = -1;
         __half* kdst = ss.kc[(size_t) li];
         __half* vdst = ss.vc[(size_t) li];
-        int kv_stride = L.global ? ctx : W;
+        const bool res = kv_res > 0 && L.global;   // --kv-resident
+        int kv_stride = L.global ? (res ? Wg : ctx) : W;
+        int stage_off_g = -1;
+        if (big && res) {   // the chunk's new cells in newK / newV (rows 0 .. T - 1); RAM and ring after the attention
+            kdst = newK;
+            vdst = newV;
+            kv_stride = tmax;
+            stage_off_g = 0;
+        }
         if (big && !L.global) {
             stage_lo = (int) std::max<int64_t>(0, p0 - (m->swa - 1));
             stage_off = (int) (p0 - stage_lo);
@@ -1918,13 +2155,18 @@ struct Engine {
             rs.kc = d_kc_tab + (size_t) li * n_sess;
             rs.vc = d_vc_tab + (size_t) li * n_sess;
         }
+        if (stage_off_g >= 0) stage_off = stage_off_g;
         k_attn_prep<<<dim3(H + 2 * HKV, T), HD / 2, 0, st>>>(qr, kr, vsrc, NQ, NKV, NKV, L.q_norm, L.k_norm,
                                                              L.global ? m->rope_freqs : nullptr, L.theta_scale, q, kdst, vdst,
-                                                             H, HKV, HD, pos0, L.global ? ctx : W, kv_stride, stage_off,
+                                                             H, HKV, HD, pos0, L.global ? (res ? Wg : ctx) : W, kv_stride, stage_off,
                                                              m->eps, rs, kvq);
         tmark(kStPrep);
         attention(li, T, p0, graph_mode, stage_lo);
         tmark(kStAttn);
+        if (res) {   // --kv-resident: the new cells to RAM (and, for a chunk, to the ring)
+            if (big) res_spill_chunk(li, T, p0);
+            else res_spill_rows(li, T);
+        }
         if (big && !L.global) {   // the chunk's K / V (its last W rows) into the ring
             const int R = (int) (p0 + T - stage_lo);
             const int r0 = std::max(stage_off, R - W);
@@ -2083,6 +2325,18 @@ struct Engine {
         const int N = m->N;
         tmr_on = timing && T > kGemmT;
         tmark(kStHead);
+        if (kv_res > 0) {   // --kv-resident: each row's session and position; RAM blocks and rings ready for them
+            if (rows_mode) {
+                for (int t = 0; t < T; ++t) {
+                    rsess[t] = hpin[32 + t];
+                    rpos[t] = hpin[16 + t];
+                    res_prepare(rsess[t], rpos[t], 1);
+                }
+            } else {
+                for (int t = 0; t < std::min(T, kGemmT); ++t) { rsess[t] = cur; rpos[t] = p0 + t; }
+                res_prepare(cur, p0, T);
+            }
+        }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
         k_embed_post<<<T, 256, 0, st>>>(x, sqrtf((float) N), m->layers[0].attn_norm, h, N, m->eps);
         tmark(kStHead);
@@ -2100,6 +2354,10 @@ struct Engine {
         }
         if (dump_layers) std::fwrite(dump_rows.data(), 4, (size_t) T * m->n_layer * N, dump_layers);
         if (next) hand_off(T, p0, heads, graph_mode);   // --layer-split: card B's layers; its last `heads` rows land in hfin
+        if (kv_res > 0) {   // (the rings now end after this step's cells)
+            if (rows_mode) for (int t = 0; t < T; ++t) gring_end[(size_t) rsess[t]] = rpos[t] + 1;
+            else gring_end[(size_t) cur] = p0 + T;
+        }
         if (heads > 0) head_rows(hfin + (size_t) (T - heads) * N, heads);
         tmark(kStHead);
         if (tmr_on) {
@@ -2273,7 +2531,17 @@ struct Engine {
     unsigned long long hits_seen[2] = {0, 0};
     /// The decode hit rate since the last call (and in all): "" when every expert is in VRAM.
     std::string hit_line() {
-        if (!d_hits) return {};
+        std::string rl;
+        if (kv_res > 0 && res_calls > 0) {   // --kv-resident: the CPU's share of the global layers' attention
+            char b2[200];
+            std::snprintf(b2, sizeof b2, "KV in RAM: %.2f GiB; CPU attention %.2f ms a global layer (%.2f waiting for the query), "
+                          "%.0f cells a call", (double) res_ram / (1ull << 30), res_ms / res_calls, res_wait / res_calls,
+                          (double) res_cells / res_calls);
+            rl = b2;
+            res_ms = res_wait = 0;
+            res_calls = res_cells = 0;
+        }
+        if (!d_hits) return rl;
         unsigned long long h[2];
         CK(cudaMemcpy(h, d_hits, 16, cudaMemcpyDeviceToHost));
         const unsigned long long dh = h[0] - hits_seen[0], dn = h[1] - hits_seen[1];
@@ -2297,6 +2565,7 @@ struct Engine {
             xpl.seen_wait = xpl.ms_wait;
         }
 #endif
+        if (!rl.empty()) out += "; " + rl;
         return out;
     }
     int16_t* d_rlog = nullptr;              // [kGemmT][n_layer][K]
@@ -3479,6 +3748,7 @@ int strata::gemma4::run(int argc, char** argv) {
     double peer_split = -1.0;   // --peer-split fill (A first, B the rest) | F (B's share of the ranked experts, 0 < F < 1)
     int split_k = 0, split_dev = 1;   // Phase 4, --layer-split K [--split-device D]: layers [K, n_layer) on card D
     bool pool_req = false;            // Phase 1c, --expert-pool on: the experts in RAM on the CPU pool (opt-in)
+    int kv_res = 0;                   // Phase 3, --kv-resident N: the global layers' newest N cells in VRAM, the rest on the CPU
     int pool_workers = 4;             // --pool-workers N: CPU threads in all (the host thread one of them)
     double pcie_frac = 0.0;           // --pcie-frac F: that share of the experts in RAM read by the GPU instead
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
@@ -3525,6 +3795,7 @@ int strata::gemma4::run(int argc, char** argv) {
             else if (v == "off" || v == "0") pool_req = false;
             else { std::fprintf(stderr, "strata-gemma4: --expert-pool takes on or off, not %s\n", v.c_str()); return 2; }
         }
+        else if (a == "--kv-resident") kv_res = std::max(0, std::atoi(next().c_str()));
         else if (a == "--pool-workers") pool_workers = std::max(1, std::atoi(next().c_str()));
         else if (a == "--pcie-frac") pcie_frac = std::min(1.0, std::max(0.0, std::atof(next().c_str())));
         else if (a == "--split-device") split_dev = std::atoi(next().c_str());
@@ -3617,6 +3888,30 @@ int strata::gemma4::run(int argc, char** argv) {
         return 2;
     }
     if (split_k > 0) E.l1 = split_k;
+    if (kv_res > 0) {
+#if !defined(STRATA_G4_CPU_POOL)
+        std::fprintf(stderr, "strata-gemma4: --kv-resident: this build has no CPU thread pool (STRATA_NATIVE_EXPERTS)\n");
+        return 2;
+#endif
+        const char* any = std::getenv("STRATA_G4_KV_RES_ANY");   // (tests: any context)
+        if (kvq || std::getenv("STRATA_G4_ATT_F32") || peer_dev >= 0 || split_k > 0 || !dump_layers.empty()) {
+            std::fprintf(stderr, "strata-gemma4: --kv-resident takes fp16 K/V and one card (not with --kv int8, STRATA_G4_ATT_F32, "
+                         "--peer-device, --layer-split or --dump-layers)\n");
+            return 2;
+        }
+        if (kv_res >= ctx) {
+            std::fprintf(stderr, "strata-gemma4: --kv-resident %d keeps every cell of a %d context in VRAM: it would do nothing\n", kv_res, ctx);
+            return 2;
+        }
+        if (ctx <= 32768 && !(any && any[0] == '1')) {
+            std::fprintf(stderr, "strata-gemma4: --kv-resident is for contexts above 32K: at %d a session's global K/V is %.2f GiB, "
+                             "which VRAM holds, and the CPU's attention would only slow decode (leave it off)\n", ctx,
+                             (double) ctx * 20480.0 / (1ull << 30));
+            return 2;
+        }
+        E.kv_res = kv_res;
+        E.use_graph = false;   // (host work in every global layer)
+    }
     if (pool_req) {
 #if !defined(STRATA_G4_CPU_POOL)
         std::fprintf(stderr, "strata-gemma4: --expert-pool: this build has no CPU expert pool (STRATA_NATIVE_EXPERTS)\n");
@@ -3801,6 +4096,21 @@ int strata::gemma4::run(int argc, char** argv) {
                      gib(fr), gib(tot));
         }
     }
+#if defined(STRATA_G4_CPU_POOL)
+    if (kv_res > 0) {   // the CPU attention's threads: the expert pool's when it runs, else its own (--pool-workers in all)
+        if (E.pool_on()) E.res_pool = E.xpl.pool.get();
+        else {
+            E.res_own = std::make_unique<strata::kernels::cpu::ExpertPool>(std::max(0, pool_workers - 1), true, true);
+            E.res_pool = E.res_own.get();
+        }
+        E.res_threads = E.res_pool->workers() + (E.res_pool->host_works() ? 1 : 0);
+        const double cell = (double) m.n_global * 2 * m.hkv_g * m.hd_g * 2;   // bytes of one position's global K / V
+        std::fprintf(stderr, "strata-gemma4: --kv-resident %d: the %d global layers keep their newest %d cells in VRAM (%.0f MiB a session), "
+                     "every cell in pinned RAM as the session grows (%d-cell blocks, %.0f MiB a block); the cells before the window "
+                     "on the CPU (%d threads, %s), merged with the GPU's; decode without graphs\n", kv_res, m.n_global, kv_res,
+                     cell * E.Wg / 1048576.0, E.kBS, cell * E.kBS / 1048576.0, E.res_threads, strata::gemma4::cpu_attn_isa());
+    }
+#endif
     E.reset();
     if (!dump_profile.empty()) E.hist_on();
     if (!dump_routing.empty()) E.rlog_on();
