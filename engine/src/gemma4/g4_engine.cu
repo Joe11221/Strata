@@ -4148,7 +4148,9 @@ int strata::gemma4::run(int argc, char** argv) {
         // the layer split: K among those whose layers' experts both cards hold, the step the slower card sets shortest (decode:
         // A also runs the head, about a layer; prompt: the chunk's layers); none fits: the K that keeps the most experts in VRAM
         auto room_a = [&](int K) { return (double) fa - bufs - kv_of(0, K) - res; };
-        auto room_b = [&](int K) { return (double) fb - (double) m.dev_bytes - bufs - kv_of(K, n) - res; };
+        // (B: 0.25 GiB more for what its engine adds there - cuBLAS, the prompt GEMM's scratch, the hand-off rows; measured: the
+        // estimate without it was 1.7% short on an RTX 2080 Ti, which then placed 2265 of its 2304 experts)
+        auto room_b = [&](int K) { return (double) fb - (double) m.dev_bytes - bufs - 0.25 * GiB - kv_of(K, n) - res; };
         auto cost = [&](int K, int mode) {
             return mode == 2 ? std::max(K * ta.pp, (n - K) * tb.pp) : std::max((K + 1) * ta.dec, (n - K) * tb.dec);
         };
@@ -4179,15 +4181,17 @@ int strata::gemma4::run(int argc, char** argv) {
         const int kd = pick(1, fit_d), kp = pick(2, fit_p);
         // the peer tier: B's share by time (two P100s: 0.6, as measured), within what each card holds
         const double tot = (double) m.exp_bytes;
-        const double ra = (double) fa - bufs - kv_of(0, n) - (double) chunk * m.Kx * m.N * 4 - res, rb = (double) fb - 0.3 * GiB - res;
+        const double ra = (double) fa - bufs - kv_of(0, n) - (double) chunk * m.Kx * m.N * 4 - res, rb = (double) fb - 0.55 * GiB - res;
         const double f_lo = std::max(0.0, 1.0 - ra / tot), f_hi = std::min(1.0, rb / tot);
         const double f_t = std::max(0.05, std::min(0.95, 1.2 * ta.dec / (ta.dec + tb.dec)));
         const double f = f_lo > f_hi ? f_hi : std::max(f_lo, std::min(f_hi, f_t));
+        // (an estimate: the placement line below gives what each card really holds)
         std::fprintf(stderr, "strata-gemma4: cards measured: A %s (sm_%d) decode %.3f ms, prompt %.2f ms, %.2f GiB free; B %s (sm_%d) decode %.3f ms, "
                      "prompt %.2f ms, %.2f GiB free -> split %d (decode-balanced%s), %d (prompt-balanced%s); peer share %.2f (by time %.2f, B holds "
                      "%.2f-%.2f%s)\n", ta.name.c_str(), ta.cc, ta.dec, ta.pp, (double) fa / GiB, tb.name.c_str(), tb.cc, tb.dec, tb.pp, (double) fb / GiB,
-                     kd, fit_d ? ", every card's experts in its VRAM" : "; no split keeps every expert in VRAM: the one that keeps the most",
-                     kp, fit_p ? ", all in VRAM" : ", the most in VRAM", f, f_t, f_lo, f_hi, f_lo > f_hi ? ": not every expert fits" : "");
+                     kd, fit_d ? ", estimated to keep every card's experts in its VRAM" : "; no split is estimated to keep every expert in VRAM: the one "
+                     "estimated to keep the most", kp, fit_p ? ", estimated all in VRAM" : ", the most in VRAM", f, f_t, f_lo, f_hi,
+                     f_lo > f_hi ? ": not every expert fits" : "");
         if (split_auto) split_k = split_auto == 2 ? kp : kd;
         if (peer_auto) peer_split = f;
     }
