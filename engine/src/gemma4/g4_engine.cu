@@ -2301,7 +2301,11 @@ struct Serve {
     /// The length a request can resume session ss at: the whole held run when it is a prefix of the prompt (shorter
     /// than it), else - the ring has moved on past the divergence - the newest checkpoint at or below it, else, when the
     /// divergence is within the ring's spare cells of the end, the divergence itself; 0 otherwise.
-    bool no_reuse = std::getenv("STRATA_G4_NO_REUSE") != nullptr;   // tests: every request reads its prompt afresh
+    // tests: STRATA_G4_NO_REUSE=1 - every request reads its prompt afresh; =prefix - only a request that extends exactly what
+    // a session holds continues it (serve's GEN -> BGEN promotion), a shared prefix is never reused
+    const char* no_reuse_env = std::getenv("STRATA_G4_NO_REUSE");
+    bool no_reuse = no_reuse_env != nullptr && std::strcmp(no_reuse_env, "prefix") != 0;
+    bool extend_only = no_reuse_env != nullptr && std::strcmp(no_reuse_env, "prefix") == 0;
     size_t resume_len(const Engine::Sess& ss, const std::vector<int32_t>& ids) const {
         if (no_reuse) return 0;
         size_t L = 0;
@@ -2311,6 +2315,7 @@ struct Serve {
         const size_t last = ids.size() - 1;   // the last prompt token is always read (its logits pick the first)
         if (L > last) L = last;
         if (L == ss.live.size()) return L;
+        if (extend_only) return 0;
         // the ring holds positions [max(0, P - W), P) of the held run P = live.size(); resuming at L needs
         // [max(0, L - window + 1), L) of them
         if (std::max<int64_t>(0, (int64_t) L - (E.m->swa - 1)) >= std::max<int64_t>(0, (int64_t) ss.live.size() - E.W)) return L;
