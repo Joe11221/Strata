@@ -4314,6 +4314,8 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     gl = gpu_list(cfg)
     if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
         return gl
+    if gemma4_kind.is_gemma4(cfg):                   # Gemma 4's first card is card A (its device 0): always the order given
+        return gl
     args = cfg.get("args") or []
     if "--peer-device" in args or "--layer-split" in args or layer_split_value(cfg) != "auto":
         return gl
@@ -10242,9 +10244,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         igpu_line = igpu_split_warning(cfg)
         if igpu_line:
             print(igpu_line, flush=True)
-        if gemma4_kind.is_gemma4(cfg) and len(gpu_list(cfg)) > 1:   # one card only: a card list would also set CUDA_VISIBLE_DEVICES to cards the engine never asked for
-            raise SystemExit(f"[strata] the {gemma4_kind.TITLE} engine runs on one GPU; set \"gpu\" to one card "
-                             f"(this config names {gpu_list(cfg)})")
+        if gemma4_kind.is_gemma4(cfg):           # one card, or two only in an explicit two-card mode (decision 35): a card list sets CUDA_VISIBLE_DEVICES
+            refusal = gemma4_kind.card_refusal(cfg, gpu_list(cfg))
+            if refusal:
+                raise SystemExit(refusal)
         if not groups and layer_split_of(cfg):
             try:
                 split = layer_split_value(cfg)          # #644: before the (minutes-long) start

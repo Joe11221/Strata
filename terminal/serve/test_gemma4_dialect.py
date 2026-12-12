@@ -191,6 +191,19 @@ class Kind(unittest.TestCase):
         own = {"arch": "gemma4", "args": ["--model", "m.gguf", "--expert-profile", "/x.strp"]}
         self.assertEqual(K.engine_args(own, announce=False), ["--model", "m.gguf", "--expert-profile", "/x.strp"])
 
+    def test_cards(self):
+        # decision 35: one card, or two only in an explicit two-card mode with a VRAM reserve; never three
+        one = {"arch": "gemma4", "args": ["--model", "m.gguf"]}
+        self.assertIsNone(K.card_refusal(one, [3]))
+        self.assertIsNotNone(K.card_refusal(one, [3, 2]))
+        peer = {"arch": "gemma4", "args": ["--model", "m.gguf", "--peer-device", "1", "--vram-reserve-mib", "2048"]}
+        self.assertIsNone(K.card_refusal(peer, [3, 2]))
+        self.assertIsNotNone(K.card_refusal(peer, [3, 2, 1]))
+        split = {"arch": "gemma4", "args": ["--model", "m.gguf", "--layer-split", "14"]}
+        self.assertIsNotNone(K.card_refusal(split, [3, 2]))                  # no explicit reserve
+        split["args"] += ["--vram-reserve-mib", "2048"]
+        self.assertIsNone(K.card_refusal(split, [3, 2]))
+
     def test_end_ids_and_literals(self):
         import gemma4_tokenizer as T
         tokens = ["<pad>", "<eos>", "<bos>", "<turn|>", "<|tool_response>", "<|channel>", "<channel|>", '<|"|>', "x"]

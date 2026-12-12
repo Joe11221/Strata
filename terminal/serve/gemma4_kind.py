@@ -79,6 +79,20 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     return args + parallel_args(cfg, args)
 
 
+def card_refusal(cfg: dict, cards: list) -> str | None:
+    """Decision 35: strata-gemma4 runs on one card, or on two with an explicit two-card mode.  Two cards are allowed only when the engine's
+    final options name --peer-device or --layer-split AND --vram-reserve-mib (the second card may hold another program), the first card listed
+    being card A (the engine's device 0).  None: the card list is fine."""
+    if len(cards) <= 1:
+        return None
+    args = engine_args(cfg, announce=False)
+    two = "--peer-device" in args or "--layer-split" in args
+    if len(cards) == 2 and two and "--vram-reserve-mib" in args:
+        return None
+    return (f"[strata] the {TITLE} engine runs on one GPU, or on two only with --peer-device or --layer-split and an explicit "
+            f"--vram-reserve-mib (this config names {cards})")
+
+
 #: the expert ranking shipped with the Terminal (terminal/data, provenance in the .json beside it)
 PROFILE_NAME = "gemma4-26b-a4b-expert-profile.strp"
 
