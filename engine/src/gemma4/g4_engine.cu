@@ -1204,6 +1204,17 @@ struct Engine {
         uint64_t buf_bytes = 0, exp_vram = 0;
         int n_exp = 0;
     } pr;
+    // ---- Phase 4, --layer-split K: this engine (card A) runs the embedding, layers [0, K) and the head; `next` (card B, its
+    // own Model with every dense weight on its card, the experts and K / V of its layers only) runs layers [K, n_layer).
+    // After A's layers, B copies A's residual and normed rows (and the positions / rows tables) into its own buffers, runs
+    // its layers, and writes its last `heads` final rows into A's; A's head reads them.  The same kernels on the same
+    // card type: the single-card logits, bit for bit.  Sessions, positions and checkpoints are A's; B mirrors the session
+    // index and saves / restores its own ring at the same positions.
+    int l0 = 0, l1 = -1;       // this engine's layers [l0, l1) (l1 = n_layer when -1)
+    int dev = 0;               // its CUDA device
+    Engine* next = nullptr;
+    cudaEvent_t ev_hand = nullptr, ev_back = nullptr;
+    bool in_layers(int l) const { return l >= l0 && l < (l1 < 0 ? m->n_layer : l1); }
     float* bst = nullptr;     // A: a prompt chunk's expert rows by sorted entry (B's copied in), then summed in expert order
     uint8_t* xq2 = nullptr;   // A: a decode step's expert inputs (quantized before the dense FFN, which B overlaps)
     bool peer_on() const { return pr.dev >= 0; }
@@ -1315,8 +1326,12 @@ struct Engine {
         const size_t NQ = (size_t) m->H * m->hd_g;
         const size_t NK = (size_t) std::max(m->hkv_s * m->hd_s, m->hkv_g * m->hd_g);
         size_t fr0 = 0, tot = 0;
+        CK(cudaGetDevice(&dev));
+        if (l1 < 0) l1 = m->n_layer;
         CK(cudaMemGetInfo(&fr0, &tot));
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_hand, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_back, cudaEventDisableTiming));
         CB(cublasCreate(&blas));
         CB(cublasSetStream(blas, st));
         tok = dalloc<int32_t>(T);
@@ -1414,15 +1429,16 @@ struct Engine {
                 return kvq ? (rows * L.hd + rows * (L.hd / 32) * 4 + 255) / 256 * 256 : rows * L.hd * 2;
             };
             size_t ring = 0;
-            for (const Layer& L : m->layers)
-                if (!L.global) ring += 2 * blk(L, (size_t) W);
+            for (int l = 0; l < m->n_layer; ++l)
+                if (!m->layers[(size_t) l].global && in_layers(l)) ring += 2 * blk(m->layers[(size_t) l], (size_t) W);
             uint8_t* rb = dalloc<uint8_t>(ring);
             ss.ring = reinterpret_cast<__half*>(rb);
             ss.ring_bytes = ring;
             size_t off = 0;
             for (int l = 0; l < m->n_layer; ++l) {
                 const Layer& L = m->layers[(size_t) l];
-                if (L.global) {
+                if (!in_layers(l)) {   // (--layer-split: the other card's layer)
+                } else if (L.global) {
                     ss.kc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
                     ss.vc[(size_t) l] = reinterpret_cast<__half*>(dalloc<uint8_t>(blk(L, (size_t) ctx)));
                 } else {
@@ -1851,7 +1867,7 @@ struct Engine {
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
         k_embed_post<<<T, 256, 0, st>>>(x, sqrtf((float) N), m->layers[0].attn_norm, h, N, m->eps);
         tmark(kStHead);
-        for (int l = 0; l < m->n_layer; ++l) {
+        for (int l = l0; l < l1; ++l) {
             const bool last = l + 1 == m->n_layer;
             layer(l, T, p0, graph_mode, last ? m->out_norm : m->layers[(size_t) l + 1].attn_norm, last ? hfin : h);
             if (dump_layers) {   // --dump-layers (eager only): x after the layer, [pos][layer][n_embd] once the rows are in
@@ -1864,6 +1880,7 @@ struct Engine {
             }
         }
         if (dump_layers) std::fwrite(dump_rows.data(), 4, (size_t) T * m->n_layer * N, dump_layers);
+        if (next) hand_off(T, p0, heads, graph_mode);   // --layer-split: card B's layers; its last `heads` rows land in hfin
         if (heads > 0) head_rows(hfin + (size_t) (T - heads) * N, heads);
         tmark(kStHead);
         if (tmr_on) {
@@ -1872,6 +1889,37 @@ struct Engine {
             t_tokens += T;
         }
         tmr_on = false;
+    }
+    /// --layer-split, on card A's stream after its layers: card B (after ev_hand) copies A's rows x / h, the positions and
+    /// the rows tables into its own buffers, runs layers [B.l0, B.l1), and writes its last `heads` final rows into A's hfin;
+    /// A's stream waits for that (ev_back).
+    void hand_off(int T, int64_t p0, int heads, bool graph_mode) {
+        Engine& b = *next;
+        const int N = m->N;
+        CK(cudaEventRecord(ev_hand, st));
+        b.cur = cur;
+        b.rows_mode = rows_mode;
+        {
+            OnDev on(b.dev);
+            auto copy = [&](const void* src, void* dst, int64_t words) {
+                k_copy_words<<<grid1(words), 256, 0, b.st>>>(static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), words);
+            };
+            CK(cudaStreamWaitEvent(b.st, ev_hand, 0));
+            copy(x, b.x, (int64_t) T * N);
+            copy(h, b.h, (int64_t) T * N);
+            copy(pos0, b.pos0, 1);
+            if (rows_mode) {
+                copy(d_rpos, b.d_rpos, T);
+                copy(d_rslot, b.d_rslot, T);
+            }
+            for (int l = b.l0; l < b.l1; ++l) {
+                const bool last = l + 1 == m->n_layer;
+                b.layer(l, T, p0, graph_mode, last ? b.m->out_norm : b.m->layers[(size_t) l + 1].attn_norm, last ? b.hfin : b.h);
+            }
+            if (heads > 0) copy(b.hfin + (size_t) (T - heads) * N, hfin + (size_t) (T - heads) * N, (int64_t) heads * N);
+            CK(cudaEventRecord(b.ev_back, b.st));
+        }
+        CK(cudaStreamWaitEvent(st, b.ev_back, 0));
     }
     FILE* dump_layers = nullptr;
     // ---- Phase 0 (docs/GEMMA4_PORT_PLAN.md): routing counts per (layer, expert), decode [0] and prompt [1] apart, on the
@@ -2146,6 +2194,7 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         ss.ck[slot].pos = p;
         ss.ck[slot].used = ++use_clock;
+        if (next) { OnDev on(next->dev); next->ckpt_save(next->sess[(size_t) (&ss - sess.data())], p); }   // (its ring too)
     }
     /// The newest checkpoint at or below p, or -1.
     int64_t ckpt_at_or_below(const Sess& ss, int64_t p) const {
@@ -2160,6 +2209,12 @@ struct Engine {
                 CK(cudaMemcpyAsync(ss.ring, ss.ck_host[i], ss.ring_bytes, cudaMemcpyHostToDevice, st));
                 CK(cudaStreamSynchronize(st));
                 ss.ck[i].used = ++use_clock;
+                if (next) {
+                    OnDev on(next->dev);
+                    Sess& nb = next->sess[(size_t) (&ss - sess.data())];
+                    if (next->ckpt_at_or_below(nb, p) != p) { std::fprintf(stderr, "strata-gemma4: --layer-split: card B lost the checkpoint at %lld\n", (long long) p); std::exit(1); }
+                    next->ckpt_restore(nb, p);
+                }
                 return;
             }
     }
@@ -2167,6 +2222,7 @@ struct Engine {
     void ckpt_drop_above(Sess& ss, int64_t p) {
         for (Ckpt& c : ss.ck)
             if (c.pos > p) c.pos = -1;
+        if (next) next->ckpt_drop_above(next->sess[(size_t) (&ss - sess.data())], p);
     }
 
     int greedy() {
@@ -2751,10 +2807,13 @@ double gib(uint64_t b) { return (double) b / (double) (1ull << 30); }
 /// (of n_layer x E) take VRAM slots, chosen in `rank` order (an STRP profile's pairs, else round robin over the layers); the
 /// rest are copied to mapped pinned RAM, which the same kernels read through the same pointer tables, so the arithmetic -
 /// and every logit - is the all-in-VRAM run's.  "" or the error.
-std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, int>>& rank, bool homes = false) {
+std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, int>>& rank, bool homes = false, int la = 0,
+                          int lb = -1) {
+    // (--layer-split: only layers [la, lb) - this card's - are placed; `rank` holds only their pairs)
     const int L = m.n_layer, E = m.E;
+    if (lb < 0) lb = L;
     const size_t one = m.layers[0].gu_bytes + m.layers[0].dn_bytes;
-    n_res = std::max(0, std::min(n_res, L * E));
+    n_res = std::max(0, std::min(n_res, (lb - la) * E));
     for (Layer& y : m.layers) {
         y.resident.assign((size_t) E, 0);
         y.gu_p.assign((size_t) E, nullptr);
@@ -2769,9 +2828,9 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
         (void) cudaGetLastError();
         return "no VRAM for " + std::to_string(n_res) + " expert slots";
     }
-    const int n_miss = L * E - n_res;
+    const int n_miss = (lb - la) * E - n_res;
     // (--expert-adapt: every expert has a home in pinned RAM - an eviction then only points the tables back to it)
-    const int n_ram = homes ? L * E : n_miss;
+    const int n_ram = homes ? (lb - la) * E : n_miss;
     if (n_ram > 0) {
         if (cudaHostAlloc(&ram, (size_t) n_ram * one, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -2779,7 +2838,7 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
         }
     }
     size_t iv = 0, ir = 0;
-    for (int l = 0; l < L; ++l) {
+    for (int l = la; l < lb; ++l) {
         Layer& y = m.layers[(size_t) l];
         for (int e = 0; e < E; ++e) {
             const uint8_t* sg = y.src_gu + (size_t) e * y.gu_bytes;
@@ -2989,6 +3048,7 @@ int strata::gemma4::run(int argc, char** argv) {
     int adapt = -1, adapt_mib = 96, adapt_every = 64;   // --expert-adapt: -1 auto (decision 31), 0 off, 1 on
     int peer_dev = -1;          // Phase 4, --peer-device B: a second card holds and computes the experts A does not
     double peer_split = -1.0;   // --peer-split fill (A first, B the rest) | F (B's share of the ranked experts, 0 < F < 1)
+    int split_k = 0, split_dev = 1;   // Phase 4, --layer-split K [--split-device D]: layers [K, n_layer) on card D
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
@@ -3026,6 +3086,8 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--expert-adapt-mib") adapt_mib = std::max(4, std::atoi(next().c_str()));      // bytes a round (96 MiB)
         else if (a == "--expert-adapt-every") adapt_every = std::max(1, std::atoi(next().c_str()));  // decode rows a round (64)
         else if (a == "--peer-device") peer_dev = std::atoi(next().c_str());
+        else if (a == "--layer-split") split_k = std::atoi(next().c_str());
+        else if (a == "--split-device") split_dev = std::atoi(next().c_str());
         else if (a == "--peer-split") {
             const std::string v = next();
             peer_split = v == "fill" ? -1.0 : std::atof(v.c_str());
@@ -3097,7 +3159,8 @@ int strata::gemma4::run(int argc, char** argv) {
         // (the experts are placed after the buffers: the chunk is the largest that still lets every expert into VRAM; when
         // none does, 1024 - a chunk streams the experts it misses from RAM - or 512 on a card with little room)
         // (--peer-device: the experts can live on card B, so A's chunk is sized without them)
-        const double ex = peer_dev >= 0 ? 0.0 : (double) m.exp_bytes, res = (double) vram_reserve_mib * 1048576.0;
+        const double ex = peer_dev >= 0 ? 0.0 : split_k > 0 ? (double) m.exp_bytes * split_k / m.n_layer : (double) m.exp_bytes,
+                     res = (double) vram_reserve_mib * 1048576.0;
         chunk = 0;
         for (int c : {2048, 1024, 512})
             if (kv + 0.35 * GiB + (double) (c - 512) / 1024.0 * 0.24 * GiB + res + ex <= (double) fr) { chunk = c; break; }
@@ -3109,7 +3172,35 @@ int strata::gemma4::run(int argc, char** argv) {
     E.use_graph = graph && dump_layers.empty();
     E.kvq = kvq;
     if (const char* v = std::getenv("STRATA_G4_ATT_F32")) E.att_f32 = std::max(0, std::min(3, std::atoi(v)));
+    if (split_k != 0 && (split_k < 1 || split_k >= m.n_layer || peer_dev >= 0 || !dump_layers.empty())) {
+        std::fprintf(stderr, "strata-gemma4: --layer-split takes 1 .. %d and not with --peer-device / --dump-layers\n", m.n_layer - 1);
+        return 2;
+    }
+    if (split_k > 0) E.l1 = split_k;
     E.init(m, ctx, chunk, n_sess);
+    Model m1;   // --layer-split: card B's copy of the dense weights, its experts and its engine
+    Engine E1;
+    if (split_k > 0) {
+        int dev_a = 0, n = 0;
+        CK(cudaGetDevice(&dev_a));
+        CK(cudaGetDeviceCount(&n));
+        int ok = 0;
+        if (split_dev < 0 || split_dev >= n || split_dev == dev_a) { std::fprintf(stderr, "strata-gemma4: --split-device %d: not another CUDA device\n", split_dev); return 2; }
+        CK(cudaDeviceCanAccessPeer(&ok, split_dev, dev_a));
+        if (!ok) { std::fprintf(stderr, "strata-gemma4: --split-device %d cannot reach device %d (no peer access)\n", split_dev, dev_a); return 1; }
+        Engine::OnDev on(split_dev);
+        const cudaError_t pe = cudaDeviceEnablePeerAccess(dev_a, 0);
+        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) { std::fprintf(stderr, "strata-gemma4: peer access: %s\n", cudaGetErrorString(pe)); return 1; }
+        (void) cudaGetLastError();
+        const std::string err = map_model(model, m1, true);
+        if (!err.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", err.c_str()); return 1; }
+        E1.kvq = kvq;
+        E1.att_f32 = E.att_f32;
+        E1.l0 = split_k;
+        E1.l1 = m.n_layer;
+        E1.init(m1, ctx, chunk, n_sess);
+        E.next = &E1;
+    }
     if (peer_dev >= 0) {
         const std::string pe = E.peer_init(peer_dev);
         if (!pe.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", pe.c_str()); return 1; }
@@ -3160,7 +3251,33 @@ int strata::gemma4::run(int argc, char** argv) {
             n_res = std::min(n_res, std::max(0, want));
         }
         const auto p0 = Clock::now();
-        if (peer_dev >= 0) {   // Phase 4: every expert in VRAM on A or B (B leaves --vram-reserve-mib free too); no RAM tier
+        if (split_k > 0) {   // --layer-split: each card's layers' experts in its VRAM in profile order, the rest in pinned RAM
+            std::vector<std::pair<int, int>> ra, rb;
+            for (const auto& pr : rank) (pr.first < split_k ? ra : rb).push_back(pr);
+            const int na = std::min<int>((int) ra.size(), room > 0 ? (int) (room / (double) one) : 0);
+            std::string pe = place_experts(m, na, ra, false, 0, split_k);
+            if (!pe.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", pe.c_str()); return 1; }
+            size_t frb = 0, totb = 0;
+            {
+                Engine::OnDev on(split_dev);
+                CK(cudaMemGetInfo(&frb, &totb));
+                const double room_b = (double) frb - (double) vram_reserve_mib * 1048576.0;
+                const int nb = std::min<int>((int) rb.size(), room_b > 0 ? (int) (room_b / (double) one) : 0);
+                pe = place_experts(m1, nb, rb, false, split_k, m.n_layer);
+                if (!pe.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", pe.c_str()); return 1; }
+                CK(cudaMemGetInfo(&frb, &totb));
+            }
+            CK(cudaMemGetInfo(&fr, &tot));
+            int dev_a = 0;
+            CK(cudaGetDevice(&dev_a));
+            std::fprintf(stderr, "strata-gemma4: --layer-split %d: layers 0-%d on device %d (experts %d of %d in VRAM, %.2f GiB), layers %d-%d on "
+                         "device %d (experts %d of %d in VRAM, %.2f GiB; dense weights %.2f GiB, its buffers and K/V %.2f GiB), %s order, placed "
+                         "in %.1f s; free: A %.2f GiB of %.2f, B %.2f GiB of %.2f (--vram-reserve-mib %d on each)\n", split_k, split_k - 1, dev_a,
+                         m.exp_resident, (int) ra.size(), gib(m.exp_vram), split_k, m.n_layer - 1, split_dev, m1.exp_resident, (int) rb.size(),
+                         gib(m1.exp_vram), gib(m1.dev_bytes), gib(E1.buf_bytes),
+                         expert_profile.empty() ? "round robin" : (profile_src + " " + expert_profile).c_str(), ms_since(p0) / 1000.0, gib(fr),
+                         gib(tot), gib(frb), gib(totb), vram_reserve_mib);
+        } else if (peer_dev >= 0) {   // Phase 4: every expert in VRAM on A or B (B leaves --vram-reserve-mib free too); no RAM tier
             size_t frb = 0, totb = 0;
             {
                 Engine::OnDev on(peer_dev);
