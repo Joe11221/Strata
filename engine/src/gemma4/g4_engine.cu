@@ -2170,6 +2170,7 @@ struct Serve {
             }
             if (!have) { window(); continue; }
             if (line.empty()) continue;
+            if (line == "QUIT") return 0;   // (serve's shutdown: STOP, then QUIT)
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
@@ -2287,7 +2288,7 @@ int strata::gemma4::run(int argc, char** argv) {
                  gib(m.dev_bytes), ms_since(t0) / 1000.0);
     if (chunk == 0) {
         // auto: the largest prompt chunk of 2048 / 1024 / 512 that leaves 0.3 GiB free beside every session's K / V.  Measured
-        // on a P100 (one 32K fp16 slot): the buffers take ~0.45 GiB at 512 and ~0.24 GiB more per 1024 tokens of chunk;
+        // on a P100 (one 32K fp16 slot): the buffers take ~0.32 GiB at 512 (0.35 counted) and ~0.24 GiB more per 1024 tokens;
         // a 16K prompt reads at ~330 / 393 / 496 tok/s at 512 / 1024 / 2048 (pp16384, docs/GEMMA4.md)
         uint64_t g = 0, r = 0;
         kv_bytes(m, ctx, g, r, kvq != 0);
@@ -2296,7 +2297,7 @@ int strata::gemma4::run(int argc, char** argv) {
         const double GiB = (double) (1ull << 30), kv = (double) ((g + r) * (uint64_t) n_sess);
         chunk = 512;
         for (int c : {2048, 1024})
-            if (kv + 0.45 * GiB + (double) (c - 512) / 1024.0 * 0.24 * GiB + 0.3 * GiB <= (double) fr) { chunk = c; break; }
+            if (kv + 0.35 * GiB + (double) (c - 512) / 1024.0 * 0.24 * GiB + 0.3 * GiB <= (double) fr) { chunk = c; break; }
         std::fprintf(stderr, "strata-gemma4: --chunk auto: %d (%.2f GiB free after the weights, K/V %.2f GiB)\n", chunk,
                      (double) fr / GiB, kv / GiB);
     }
