@@ -184,8 +184,12 @@ class Kind(unittest.TestCase):
 
     def test_engine_args(self):
         cfg = {"arch": "gemma4", "args": ["--model", "m.gguf", "--max-context", "32768", "--kv", "fp16", "--vision"], "parallel": 3}
-        self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "m.gguf", "--max-context", "32768", "--kv", "fp16", "--batch", "3"])
-        self.assertEqual(K.engine_args({"arch": "gemma4", "args": ["--model", "m.gguf"]}, announce=False), ["--model", "m.gguf"])
+        prof = ["--expert-profile", str(K.default_expert_profile())]          # decision 28: the shipped ranking, unless the config names one
+        self.assertIsNotNone(K.default_expert_profile())
+        self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "m.gguf", "--max-context", "32768", "--kv", "fp16"] + prof + ["--batch", "3"])
+        self.assertEqual(K.engine_args({"arch": "gemma4", "args": ["--model", "m.gguf"]}, announce=False), ["--model", "m.gguf"] + prof)
+        own = {"arch": "gemma4", "args": ["--model", "m.gguf", "--expert-profile", "/x.strp"]}
+        self.assertEqual(K.engine_args(own, announce=False), ["--model", "m.gguf", "--expert-profile", "/x.strp"])
 
     def test_end_ids_and_literals(self):
         import gemma4_tokenizer as T
