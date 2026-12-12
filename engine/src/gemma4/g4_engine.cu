@@ -1213,7 +1213,70 @@ struct Engine {
     int l0 = 0, l1 = -1;       // this engine's layers [l0, l1) (l1 = n_layer when -1)
     int dev = 0;               // its CUDA device
     Engine* next = nullptr;
-    cudaEvent_t ev_hand = nullptr, ev_back = nullptr;
+    cudaEvent_t ev_hand = nullptr, ev_back = nullptr, ev_copied = nullptr;
+    // A prompt chunk's card-B part on a host thread of its own (card B's expert sort waits for B on the host), so A reads
+    // chunk c + 1 while B reads chunk c; A waits only until B has copied its rows.  Anything else that touches B (a decode
+    // step, a checkpoint, the chunk that gets logits) waits for the thread to be idle first.  STRATA_G4_SPLIT_SYNC=1: none.
+    struct Stage {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool job = false, busy = false, copied = true, started = false;
+        int T = 0, cur = 0;
+        int64_t p0 = 0;
+    } stg;
+    bool pipe = !(std::getenv("STRATA_G4_SPLIT_SYNC") && std::getenv("STRATA_G4_SPLIT_SYNC")[0] == '1');
+    bool chunk_async = false;   // process(): this chunk's B part goes to the thread
+    void stage_drain() {
+        if (!next || !stg.started) return;
+        std::unique_lock<std::mutex> lk(stg.mu);
+        stg.cv.wait(lk, [&] { return !stg.job && !stg.busy; });
+    }
+    /// Before A overwrites its rows / positions for the next chunk: B's copies of the last ones are on B's stream (host
+    /// side), and A's stream waits for them (ev_copied).
+    void stage_wait_copied() {
+        if (!next || !stg.started) return;
+        {
+            std::unique_lock<std::mutex> lk(stg.mu);
+            stg.cv.wait(lk, [&] { return stg.copied; });
+        }
+        CK(cudaStreamWaitEvent(st, next->ev_copied, 0));
+    }
+    void stage_start() {
+        stg.started = true;
+        std::thread([this] {
+            Engine& b = *next;
+            CK(cudaSetDevice(b.dev));
+            for (;;) {
+                int T, c;
+                int64_t p0;
+                {
+                    std::unique_lock<std::mutex> lk(stg.mu);
+                    stg.cv.wait(lk, [&] { return stg.job; });
+                    T = stg.T;
+                    p0 = stg.p0;
+                    c = stg.cur;
+                }
+                b.cur = c;
+                b.rows_mode = false;
+                b_copies(T, false);
+                CK(cudaEventRecord(b.ev_copied, b.st));
+                {
+                    std::lock_guard<std::mutex> lk(stg.mu);
+                    stg.copied = true;
+                }
+                stg.cv.notify_all();
+                b_layers(T, p0, false);
+                CK(cudaEventRecord(b.ev_back, b.st));
+                CK(cudaStreamSynchronize(b.st));
+                {
+                    std::lock_guard<std::mutex> lk(stg.mu);
+                    stg.job = false;
+                    stg.busy = false;
+                }
+                stg.cv.notify_all();
+            }
+        }).detach();
+    }
     bool in_layers(int l) const { return l >= l0 && l < (l1 < 0 ? m->n_layer : l1); }
     float* bst = nullptr;     // A: a prompt chunk's expert rows by sorted entry (B's copied in), then summed in expert order
     uint8_t* xq2 = nullptr;   // A: a decode step's expert inputs (quantized before the dense FFN, which B overlaps)
@@ -1332,6 +1395,7 @@ struct Engine {
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&ev_hand, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ev_back, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_copied, cudaEventDisableTiming));
         CB(cublasCreate(&blas));
         CB(cublasSetStream(blas, st));
         tok = dalloc<int32_t>(T);
@@ -1893,30 +1957,53 @@ struct Engine {
     /// --layer-split, on card A's stream after its layers: card B (after ev_hand) copies A's rows x / h, the positions and
     /// the rows tables into its own buffers, runs layers [B.l0, B.l1), and writes its last `heads` final rows into A's hfin;
     /// A's stream waits for that (ev_back).
+    void b_copy(const void* src, void* dst, int64_t words) {   // (on B's stream, B's device current)
+        k_copy_words<<<grid1(words), 256, 0, next->st>>>(static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), words);
+    }
+    void b_copies(int T, bool rows) {   // B (after ev_hand): A's rows, positions and rows tables into B's buffers
+        Engine& b = *next;
+        CK(cudaStreamWaitEvent(b.st, ev_hand, 0));
+        b_copy(x, b.x, (int64_t) T * m->N);
+        b_copy(h, b.h, (int64_t) T * m->N);
+        b_copy(pos0, b.pos0, 1);
+        if (rows) {
+            b_copy(d_rpos, b.d_rpos, T);
+            b_copy(d_rslot, b.d_rslot, T);
+        }
+    }
+    void b_layers(int T, int64_t p0, bool graph_mode) {
+        Engine& b = *next;
+        for (int l = b.l0; l < b.l1; ++l) {
+            const bool last = l + 1 == m->n_layer;
+            b.layer(l, T, p0, graph_mode, last ? b.m->out_norm : b.m->layers[(size_t) l + 1].attn_norm, last ? b.hfin : b.h);
+        }
+    }
     void hand_off(int T, int64_t p0, int heads, bool graph_mode) {
         Engine& b = *next;
         const int N = m->N;
         CK(cudaEventRecord(ev_hand, st));
+        if (chunk_async) {   // a prompt chunk without logits: B's part on the stage thread
+            if (!stg.started) stage_start();
+            stage_drain();   // (B's last chunk done: by now A has read this one beside it)
+            {
+                std::lock_guard<std::mutex> lk(stg.mu);
+                stg.T = T;
+                stg.p0 = p0;
+                stg.cur = cur;
+                stg.job = stg.busy = true;
+                stg.copied = false;
+            }
+            stg.cv.notify_all();
+            return;
+        }
+        stage_drain();
         b.cur = cur;
         b.rows_mode = rows_mode;
         {
             OnDev on(b.dev);
-            auto copy = [&](const void* src, void* dst, int64_t words) {
-                k_copy_words<<<grid1(words), 256, 0, b.st>>>(static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), words);
-            };
-            CK(cudaStreamWaitEvent(b.st, ev_hand, 0));
-            copy(x, b.x, (int64_t) T * N);
-            copy(h, b.h, (int64_t) T * N);
-            copy(pos0, b.pos0, 1);
-            if (rows_mode) {
-                copy(d_rpos, b.d_rpos, T);
-                copy(d_rslot, b.d_rslot, T);
-            }
-            for (int l = b.l0; l < b.l1; ++l) {
-                const bool last = l + 1 == m->n_layer;
-                b.layer(l, T, p0, graph_mode, last ? b.m->out_norm : b.m->layers[(size_t) l + 1].attn_norm, last ? b.hfin : b.h);
-            }
-            if (heads > 0) copy(b.hfin + (size_t) (T - heads) * N, hfin + (size_t) (T - heads) * N, (int64_t) heads * N);
+            b_copies(T, rows_mode);
+            b_layers(T, p0, graph_mode);
+            if (heads > 0) b_copy(b.hfin + (size_t) (T - heads) * N, hfin + (size_t) (T - heads) * N, (int64_t) heads * N);
             CK(cudaEventRecord(b.ev_back, b.st));
         }
         CK(cudaStreamWaitEvent(st, b.ev_back, 0));
@@ -2155,10 +2242,13 @@ struct Engine {
             for (int64_t b : split_at)                                    // STRATA_G4_SPLIT_AT (tests): more boundaries
                 if (b > pos && b < pos + T) T = b - pos;
             CK(cudaStreamSynchronize(st));
+            stage_wait_copied();   // (--layer-split: B has taken the last chunk's rows)
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            chunk_async = next && pipe && i + T < n;
             forward((int) T, pos, i + T == n ? 1 : 0, false);
+            chunk_async = false;
             pos += T;
             i += T;
             CK(cudaStreamSynchronize(st));
@@ -2173,6 +2263,7 @@ struct Engine {
     // checkpoint at or below the divergence, in pinned host memory (ckpt_slots per session, the least recently used goes)
     void ckpt_save(Sess& ss, int64_t p) {
         if (ckpt_slots <= 0) return;
+        stage_drain();
         if (ss.ck_host.empty()) {
             ss.ck_host.assign((size_t) ckpt_slots, nullptr);
             ss.ck.assign((size_t) ckpt_slots, Ckpt{});
@@ -2204,6 +2295,7 @@ struct Engine {
         return best;
     }
     void ckpt_restore(Sess& ss, int64_t p) {
+        stage_drain();
         for (size_t i = 0; i < ss.ck.size(); ++i)
             if (ss.ck[i].pos == p) {
                 CK(cudaMemcpyAsync(ss.ring, ss.ck_host[i], ss.ring_bytes, cudaMemcpyHostToDevice, st));
@@ -2222,6 +2314,7 @@ struct Engine {
     void ckpt_drop_above(Sess& ss, int64_t p) {
         for (Ckpt& c : ss.ck)
             if (c.pos > p) c.pos = -1;
+        stage_drain();
         if (next) next->ckpt_drop_above(next->sess[(size_t) (&ss - sess.data())], p);
     }
 
