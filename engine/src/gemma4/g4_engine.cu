@@ -2909,6 +2909,8 @@ struct Serve {
         bool cancelled = false;
         E.slice = n_active > 0 ? read_slice : 0;
         Clock::time_point t_slice = Clock::now();
+        const Clock::time_point t_read = t_slice;
+        long long wins_read = 0;   // (--layer-split: decode windows since the read began)
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
@@ -2917,10 +2919,18 @@ struct Serve {
                 poll_control();
                 // the decode floor: windows so that the decoders average `floor` tokens a second over the slice and the windows
                 // together (W = floor x slice / (1 - floor x window)), the read keeping at least a quarter of the time
+                if (E.next) {   // --layer-split: windows until the decoders have `floor` tokens a second since the read began
+                    int w = 0;   // (a slice's card-B part ends inside the first window, so its time is not the window's)
+                    for (; w < 256 && n_active > 0 && (w < read_windows || wins_read < (long long) std::ceil(floor * ms_since(t_read) / 1000.0)); ++w) {
+                        window();
+                        ++wins_read;
+                    }
+                } else {
                 const double share = std::min(0.75, floor * win_ms / 1000.0);
                 const int want = floor > 0 ? (int) std::ceil(floor * ms_since(t_slice) / 1000.0 / (1.0 - share)) : 0;
                 const int nw = std::min(256, std::max(read_windows, want));
                 for (int w = 0; w < nw && n_active > 0; ++w) window();
+                }
             } else {
                 poll_control();
             }
