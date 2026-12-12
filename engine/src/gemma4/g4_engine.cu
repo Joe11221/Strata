@@ -4143,7 +4143,7 @@ int strata::gemma4::run(int argc, char** argv) {
             for (int l = l0; l < l1; ++l) b += m.layers[(size_t) l].global ? kv_g : kv_s;
             return b;
         };
-        const double bufs = (0.5 + (double) (std::max(chunk, 512) - 512) / 1024.0 * 0.24) * GiB, res = (double) vram_reserve_mib * 1048576.0;
+        const double bufs = (0.4 + (double) (std::max(chunk, 512) - 512) / 1024.0 * 0.24) * GiB, res = (double) vram_reserve_mib * 1048576.0;
         const double per = (double) m.exp_bytes / n;   // one layer's experts
         // the layer split: K among those whose layers' experts both cards hold, the step the slower card sets shortest (decode:
         // A also runs the head, about a layer; prompt: the chunk's layers); none fits: the K that keeps the most experts in VRAM
@@ -4152,12 +4152,22 @@ int strata::gemma4::run(int argc, char** argv) {
         auto cost = [&](int K, int mode) {
             return mode == 2 ? std::max(K * ta.pp, (n - K) * tb.pp) : std::max((K + 1) * ta.dec, (n - K) * tb.dec);
         };
+        // (costs within 2% of the best are a tie - the cards' timings are that noisy - and a tie goes to the K the time ratio
+        // alone gives: n tB / (tA + tB), one less for decode's head)
+        const int k0d = std::max(2, std::min(n - 2, (int) std::lround(n * tb.dec / (ta.dec + tb.dec)) - 1));
+        const int k0p = std::max(2, std::min(n - 2, (int) std::lround(n * tb.pp / (ta.pp + tb.pp))));
         auto pick = [&](int mode, bool& fit) {
             int best = -1;
             for (int K = 2; K <= n - 2; ++K)
                 if (room_a(K) >= K * per && room_b(K) >= (n - K) * per && (best < 0 || cost(K, mode) < cost(best, mode))) best = K;
             fit = best >= 0;
-            if (fit) return best;
+            if (fit) {
+                const double c = cost(best, mode);
+                const int k0 = mode == 2 ? k0p : k0d;
+                for (int K = 2; K <= n - 2; ++K)
+                    if (room_a(K) >= K * per && room_b(K) >= (n - K) * per && cost(K, mode) <= c * 1.02 && std::abs(K - k0) < std::abs(best - k0)) best = K;
+                return best;
+            }
             double br = -1;
             for (int K = 2; K <= n - 2; ++K) {
                 const double r = std::min((double) K, std::max(0.0, room_a(K) / per)) + std::min((double) (n - K), std::max(0.0, room_b(K) / per));
