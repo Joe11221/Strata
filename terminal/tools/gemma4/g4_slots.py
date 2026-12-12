@@ -36,6 +36,15 @@ class Eng:
         self.p.stdin.write(s + "\n")
         self.p.stdin.flush()
 
+    def quit(self):
+        """QUIT, then wait for the engine to exit (its VRAM is free for the next start only then)."""
+        try:
+            self.send("QUIT")
+            self.p.stdin.close()
+        except OSError:
+            pass
+        self.p.wait(timeout=120)
+
     def ready(self):
         while True:
             _, ln = self.get(1800)
@@ -58,8 +67,8 @@ def start(a, slots, windows=None):
 def smoke(a):
     rows = json.load(open(a.prompts, encoding="utf-8"))
     e = start(a, a.slots)
-    if not e.p.poll() is None:
-        print("engine exited"); return 1
+    if e.p.poll() is not None:
+        print("the engine exited at start (see its log)"); return 1
     t0 = time.monotonic()
     for s in range(a.slots):
         e.send(f"BGEN {s} {a.n} " + ",".join(map(str, rows[s % len(rows)]["ids"])))
@@ -80,7 +89,7 @@ def smoke(a):
     for s in sorted(done):
         print(f"slot {s}: {toks[s]} BT tokens, {done[s][0]} at {done[s][1]:.1f} s")
     print(f"{sum(toks.values())} tokens in {wall:.1f} s: {sum(toks.values()) / wall:.1f} tok/s in all")
-    e.send("QUIT")
+    e.quit()
     return 0
 
 
@@ -89,6 +98,8 @@ def reader(a):
     rpath, ridx = a.reader.rsplit(":", 1)
     rprompt = json.load(open(rpath, encoding="utf-8"))[int(ridx)]["ids"]
     e = start(a, 2, a.windows)
+    if e.p.poll() is not None:
+        print("the engine exited at start (see its log)"); return 1
     e.send(f"BGEN 0 3000 " + ",".join(map(str, rows[0]["ids"])))
     bt = []
     t_read0 = t_read1 = None
@@ -115,7 +126,7 @@ def reader(a):
           f"tok/s, after {rate(t_read1, bt[-1]):.1f} tok/s; the read ({len(rprompt)} tokens) took {t_read1 - t_read0:.1f} s "
           f"({len(rprompt) / (t_read1 - t_read0):.0f} tok/s)", flush=True)
     e.send("BSTOP 0")
-    e.send("QUIT")
+    e.quit()
     return 0
 
 
