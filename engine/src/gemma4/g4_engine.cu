@@ -2201,25 +2201,25 @@ struct Serve {
     // get enough windows to hold `floor` tokens a second each (STRATA_G4_DECODE_FLOOR, 0: read_windows only)
     int read_slice = 512;
     double floor = 14.5;
-    std::vector<float> cv;
-    std::vector<int32_t> ci;
+    std::vector<float> cand_vals;
+    std::vector<int32_t> cand_ids;
     bool cand_check = std::getenv("STRATA_G4_CAND_CHECK") != nullptr;
     long long cand_checked = 0, cand_bad = 0;
     int pick(int row, const Sampling& smp, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
         if (cands_ok(smp)) {
-            E.host_cands(row, cv, ci);
+            E.host_cands(row, cand_vals, cand_ids);
             if (cand_check) {   // STRATA_G4_CAND_CHECK=1 (tests): the GPU's 64 against the host's top 64 of the same row
                 E.host_logits(lg, row);
                 std::vector<int> idx(lg.size());
                 for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
                 std::partial_sort(idx.begin(), idx.begin() + 64, idx.end(), [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; });
                 int bad = 0;
-                for (int i = 0; i < 64; ++i) bad += lg[(size_t) idx[(size_t) i]] != cv[(size_t) i];
+                for (int i = 0; i < 64; ++i) bad += lg[(size_t) idx[(size_t) i]] != cand_vals[(size_t) i];
                 ++cand_checked;
                 cand_bad += bad != 0;
                 if (bad) std::fprintf(stderr, "strata-gemma4: GPU candidates differ from the host's top 64 in %d values\n", bad);
             }
-            return sample_cands(cv, ci, smp, rng);
+            return sample_cands(cand_vals, cand_ids, smp, rng);
         }
         E.host_logits(lg, row);
         return sample(lg, smp, hist, rng);
