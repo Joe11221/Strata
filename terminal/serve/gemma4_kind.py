@@ -16,6 +16,7 @@ Text only (no picture reader), no drafter.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 ARCH = "gemma4"
@@ -71,7 +72,20 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         del args[at:at + (2 if at + 1 < len(args) and not str(args[at + 1]).startswith("--") else 1)]
         if announce:
             print("[strata] Gemma 4: this engine reads text only, so it starts without --vision", flush=True)
+    if "--expert-profile" not in args and not os.environ.get("STRATA_GEMMA4_EXPERT_PROFILE"):
+        prof = default_expert_profile()          # decision 28: the shipped ranking, so --expert-cache auto places experts by use, not round robin
+        if prof is not None:
+            args += ["--expert-profile", str(prof)]
     return args + parallel_args(cfg, args)
+
+
+#: the expert ranking shipped with the Terminal (terminal/data, provenance in the .json beside it)
+PROFILE_NAME = "gemma4-26b-a4b-expert-profile.strp"
+
+
+def default_expert_profile() -> Path | None:
+    p = Path(__file__).resolve().parents[1] / "data" / PROFILE_NAME
+    return p if p.is_file() else None
 
 
 def model_path(cfg: dict) -> Path | None:

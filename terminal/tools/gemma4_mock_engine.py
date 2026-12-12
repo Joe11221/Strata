@@ -23,7 +23,8 @@ import time
 #: strata-q36's flags (q36_engine.cu run()) -> number of values; serve mode skips any other flag with its value
 KNOWN = {"--serve": 0, "--model": 1, "--native": 1, "--max-context": 1, "--ctx": 1, "--chunk": 1, "--prefill": 1, "--kv": 1, "--batch": 1,
          "--slots": 1, "--no-graph": 0, "--no-warmup": 0, "--pool-workers": 1, "--cpu-threads": 1, "--gpu": 1, "--max-new": 1,
-         "--script": 1, "--record": 1, "--delay": 1, "--case": 1}
+         "--script": 1, "--record": 1, "--delay": 1, "--case": 1,
+         "--expert-profile": 1, "--expert-cache": 1, "--expert-adapt": 1, "--vram-reserve-mib": 1}
 #: strata-q36's GEN keys; any other key is ignored by the engine (recorded here so a test can see what serve sends)
 GEN_KEYS = {"temperature", "top_p", "top_k", "min_p", "penalty_last_n", "penalty_repeat", "penalty_freq", "penalty_present", "seed", "img_keys"}
 END_IDS = tuple(int(x) for x in (os.environ.get("GEMMA4_MOCK_END_IDS") or "1,106,50").split(",") if x.strip())
