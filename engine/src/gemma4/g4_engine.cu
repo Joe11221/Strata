@@ -699,6 +699,17 @@ __global__ void k_gather_f16(const float* src, const int32_t* tok, int n, __half
     const float* s = src + (size_t) tok[r] * n;
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) r * n + i] = __float2half(s[i]);
 }
+/// Phase 0 routing counts: cnt[ids[e]] += 1 for every entry (one layer's [n_expert] counters).  Grid-stride, one launch.
+__global__ void k_route_hist(const int32_t* ids, int n, unsigned long long* cnt) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) atomicAdd(&cnt[ids[e]], 1ull);
+}
+/// Phase 0 routing log: row t's K picks of one layer -> log[(t * n_layer + li) * K ..].
+__global__ void k_route_log(const int32_t* ids, int K_, int T, int n_layer, int li, int16_t* log) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * K_) return;
+    const int t = i / K_, k = i % K_;
+    log[((size_t) t * n_layer + li) * K_ + k] = (int16_t) ids[i];
+}
 __global__ void k_count(const int32_t* ids, int n, int32_t* cnt) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e < n) atomicAdd(&cnt[ids[e]], 1);
@@ -1500,6 +1511,8 @@ struct Engine {
             CB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, E, T, N, &one, L.router, N, rin, N, &zero, lr, E));
         }
         k_topk<<<(T + 7) / 8, 256, 0, st>>>(lr, E, Kx, L.dscale, ids, wts, T);
+        if (d_hist) k_route_hist<<<std::min<int>(64, grid1((int64_t) T * Kx)), 256, 0, st>>>(ids, T * Kx, d_hist + ((size_t) (T > kGemmT ? m->n_layer : 0) + li) * E);
+        if (d_rlog && T <= kGemmT) k_route_log<<<grid1((int64_t) T * Kx), 256, 0, st>>>(ids, Kx, T, m->n_layer, li, d_rlog);
         tmark(kStRouter);
         // the dense FFN
         if (big) {
@@ -1605,6 +1618,63 @@ struct Engine {
         tmr_on = false;
     }
     FILE* dump_layers = nullptr;
+    // ---- Phase 0 (docs/GEMMA4_PORT_PLAN.md): routing counts per (layer, expert), decode [0] and prompt [1] apart, on the
+    // device (graph-safe); and each decode row's picks, logged for offline hit-rate curves.  Off unless asked.
+    unsigned long long* d_hist = nullptr;   // [2][n_layer][n_expert]
+    int16_t* d_rlog = nullptr;              // [kGemmT][n_layer][K]
+    FILE* rlog = nullptr;
+    long long rlog_rows = 0;
+    void hist_on() {
+        if (!d_hist) d_hist = dalloc<unsigned long long>((size_t) 2 * m->n_layer * m->E);
+    }
+    void rlog_on() {   // before warmup, so the captured decode graphs carry the log kernel; the file comes later
+        if (!d_rlog) d_rlog = dalloc<int16_t>((size_t) kGemmT * m->n_layer * m->Kx);
+    }
+    /// After a decode step / window of `rows` rows: their logged picks to the file (int16, [row][layer][K]).
+    void rlog_flush(int rows) {
+        if (!rlog || rows <= 0) return;
+        std::vector<int16_t> h((size_t) rows * m->n_layer * m->Kx);
+        CK(cudaMemcpyAsync(h.data(), d_rlog, h.size() * 2, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        std::fwrite(h.data(), 2, h.size(), rlog);
+        rlog_rows += rows;
+    }
+    /// The counts as an STRP v1 profile (tools/make_profile.py's format: the (layer, expert) pairs by decode count, then
+    /// prompt count) and as text (`F.counts`: layer expert decode prompt).
+    void write_profile(const std::string& path) {
+        if (!d_hist) return;
+        const int L = m->n_layer, E = m->E;
+        std::vector<unsigned long long> c((size_t) 2 * L * E);
+        CK(cudaMemcpy(c.data(), d_hist, c.size() * 8, cudaMemcpyDeviceToHost));
+        std::vector<std::pair<int, int>> pr;
+        for (int l = 0; l < L; ++l)
+            for (int e = 0; e < E; ++e) pr.push_back({l, e});
+        auto dc = [&](const std::pair<int, int>& p) { return c[(size_t) p.first * E + p.second]; };
+        auto pc = [&](const std::pair<int, int>& p) { return c[(size_t) (L + p.first) * E + p.second]; };
+        std::stable_sort(pr.begin(), pr.end(), [&](const auto& a, const auto& b) {
+            return dc(a) != dc(b) ? dc(a) > dc(b) : pc(a) > pc(b);
+        });
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) { std::fprintf(stderr, "strata-gemma4: cannot write %s\n", path.c_str()); return; }
+        const char magic[4] = {'S', 'T', 'R', 'P'};
+        const uint32_t hdr[5] = {1u, (uint32_t) L, (uint32_t) E, (uint32_t) (L * E), (uint32_t) pr.size()};
+        std::fwrite(magic, 1, 4, f);
+        std::fwrite(hdr, 4, 5, f);
+        for (const auto& p : pr) {
+            const uint16_t e2[2] = {(uint16_t) p.first, (uint16_t) p.second};
+            std::fwrite(e2, 2, 2, f);
+        }
+        std::fclose(f);
+        FILE* t = std::fopen((path + ".counts").c_str(), "w");
+        if (t) {
+            std::fprintf(t, "layer expert decode prompt\n");
+            for (int l = 0; l < L; ++l)
+                for (int e = 0; e < E; ++e)
+                    std::fprintf(t, "%d %d %llu %llu\n", l, e, c[(size_t) l * E + e], c[(size_t) (L + l) * E + e]);
+            std::fclose(t);
+        }
+        std::fprintf(stderr, "strata-gemma4: expert profile %s (%d x %d pairs) and %s.counts written\n", path.c_str(), L, E, path.c_str());
+    }
     std::vector<int64_t> split_at;   // STRATA_G4_SPLIT_AT=a,b,..: chunk boundaries at these positions (tests: a fresh read
                                      // with a resumed read's boundaries must give its exact state)
     std::vector<float> dump_rows;
@@ -1652,6 +1722,7 @@ struct Engine {
             CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             graph_run(sess[(size_t) cur].g1, [&] { forward(1, pos, 1, use_graph); });
+            rlog_flush(1);
             pos += 1;
             on_chunk(1);
             return 1;
@@ -1754,6 +1825,7 @@ struct Engine {
         if (it == row_graphs.end()) it = row_graphs.emplace(nb, nullptr).first;
         graph_run(it->second, [&] { forward(nb, 0, nb, true); });
         rows_mode = false;
+        rlog_flush(nb);
         CK(cudaMemcpyAsync(hpin + 48, pick, (size_t) nb * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         for (int r = 0; r < nb; ++r) {
@@ -2219,7 +2291,9 @@ void print_info(const Model& m, const std::string& path, int ctx, int chunk, int
 }  // namespace
 
 int strata::gemma4::run(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, tokens_file, dump_layers;
+    std::string model, tokens, force, dump_full, tokens_file, dump_layers, dump_profile, dump_routing;
+    int bench_rows = 0;
+    bool stop_eos = false;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
@@ -2242,6 +2316,10 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--force") force = next();
         else if (a == "--dump-full-logits") dump_full = next();
         else if (a == "--tokens-file") tokens_file = next();   // one prompt of ids per line: "gen[i]:" lines, a fresh state each
+        else if (a == "--dump-expert-profile") dump_profile = next();   // Phase 0: STRP v1 of the routing counts (+ .counts)
+        else if (a == "--dump-routing") dump_routing = next();          // Phase 0: every decode row's picks (int16 [row][layer][K])
+        else if (a == "--stop-eos") stop_eos = true;   // --tokens-file: an answer ends at an end-of-generation id
+        else if (a == "--bench-rows") bench_rows = std::atoi(next().c_str());   // Phase 0: decode windows of 1 .. N sessions
         else if (a == "--dump-layers") dump_layers = next();   // x after every layer, [pos][layer][n_embd] f32 (eager)
         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
@@ -2270,7 +2348,7 @@ int strata::gemma4::run(int argc, char** argv) {
     }
     if (model.empty()) { std::fprintf(stderr, "strata-gemma4: --model is required\n"); return 2; }
     if ((chunk != 0 && chunk <= kGemmT) || chunk > 4096 || ctx < 1024) { std::fprintf(stderr, "strata-gemma4: bad --chunk (9 .. 4096) / --max-context (>= 1024)\n"); return 2; }
-    const int n_sess = std::max(1, batch);
+    const int n_sess = std::max({1, batch, bench_rows});
     Model m;
     const auto t0 = Clock::now();
     try {
@@ -2317,7 +2395,70 @@ int strata::gemma4::run(int argc, char** argv) {
                      E.att_f32 ? " (STRATA_G4_ATT_F32: FP32 prompt attention)" : "");
     }
     E.reset();
+    if (!dump_profile.empty()) E.hist_on();
+    if (!dump_routing.empty()) E.rlog_on();
     if (warm) E.warmup();
+    if (E.d_hist) CK(cudaMemset(E.d_hist, 0, (size_t) 2 * m.n_layer * m.E * 8));   // (the warmup's routings not counted)
+    if (!dump_routing.empty()) {
+        E.rlog = std::fopen(dump_routing.c_str(), "wb");
+        if (!E.rlog) { std::fprintf(stderr, "strata-gemma4: cannot write %s\n", dump_routing.c_str()); return 2; }
+    }
+    struct AtExit {   // the Phase 0 files on every way out (serve's QUIT / EOF too)
+        Engine& E;
+        std::string prof;
+        ~AtExit() {
+            if (!prof.empty()) E.write_profile(prof);
+            if (E.rlog) {
+                std::fclose(E.rlog);
+                std::fprintf(stderr, "strata-gemma4: routing log: %lld decode rows\n", E.rlog_rows);
+            }
+        }
+    } at_exit{E, dump_profile};
+    if (bench_rows > 0) {
+        // Phase 0: decode windows of nb = 1, 2, 4, 8 .. bench_rows sessions at once (one row each, the batch path), each session
+        // after its own 64-token prompt; 64 windows per nb; then the single-session decode path for comparison
+        std::mt19937 rng(4321);
+        for (int nb = 1; nb <= bench_rows; nb = nb < 8 ? nb * 2 : nb + 8) {
+            const int n = std::min(nb, bench_rows);
+            std::vector<Engine::Row> rows((size_t) n);
+            for (int s = 0; s < n; ++s) {
+                std::vector<int32_t> pr(64);
+                for (auto& t : pr) t = (int32_t) (rng() % 200000u);
+                E.select(s);
+                E.reset();
+                E.process(pr.data(), (int64_t) pr.size(), [](int64_t) {});
+                rows[(size_t) s] = {s, E.greedy()};
+                E.sess[(size_t) s].pos = E.pos;
+            }
+            E.step_rows(rows.data(), n);   // (captures this size's graph)
+            for (int s = 0; s < n; ++s) rows[(size_t) s].tok = E.rows_pick[s];
+            CK(cudaStreamSynchronize(E.st));
+            const auto a0 = Clock::now();
+            for (int w = 0; w < 64; ++w) {
+                E.step_rows(rows.data(), n);
+                for (int s = 0; s < n; ++s) rows[(size_t) s].tok = E.rows_pick[s];
+            }
+            const double ms = ms_since(a0);
+            std::printf("bench rows %d: %.2f ms per window, %.1f tok/s per row, %.1f tok/s in all\n", n, ms / 64.0,
+                        64.0 * 1000.0 / ms, 64.0 * n * 1000.0 / ms);
+            std::fflush(stdout);
+            if (n == bench_rows) break;
+        }
+        E.select(0);
+        E.reset();
+        std::vector<int32_t> pr(64);
+        for (auto& t : pr) t = (int32_t) (rng() % 200000u);
+        E.process(pr.data(), 64, [](int64_t) {});
+        int nx = E.greedy();
+        const auto a0 = Clock::now();
+        for (int i = 0; i < 64; ++i) {
+            const int32_t one = nx;
+            E.process(&one, 1, [](int64_t) {});
+            nx = E.greedy();
+        }
+        std::printf("bench single-session decode path (%s): %.1f tok/s\n", E.use_graph ? "graph" : "no graph", 64.0 * 1000.0 / ms_since(a0));
+        return 0;
+    }
     if (const char* v = std::getenv("STRATA_G4_SPLIT_AT"))
         for (const int32_t b : parse_ids(v)) E.split_at.push_back(b);
     if (serve_mode) {
@@ -2371,7 +2512,7 @@ int strata::gemma4::run(int argc, char** argv) {
                 for (int i = 0; i < n_gen; ++i) {
                     const int a = E.greedy();
                     g.push_back(a);
-                    if (i + 1 == n_gen || (int64_t) pr.size() + i + 1 >= ctx) break;
+                    if (i + 1 == n_gen || (int64_t) pr.size() + i + 1 >= ctx || (stop_eos && is_eos(a))) break;
                     const int32_t nx = a;
                     E.process(&nx, 1, [](int64_t) {});
                 }

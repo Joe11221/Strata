@@ -67,3 +67,28 @@ def m5_prompts() -> list[str]:
         "Case 1765400000000000000. In one sentence, what do these functions compute?\n\n" + code_prompt(16000 // 62),
         "[1765400000000000000] Explain how a B-tree insertion works, step by step, in about 500 words.",
     ]
+
+
+#: Phase 0's decode workload (routing traces for the expert hit-rate curve): varied tasks, answers up to a few hundred tokens.
+P0 = [
+    "Write a Python class implementing an LRU cache with get and put, with type hints and a short docstring.",
+    "Explain the difference between TCP and UDP for a junior developer, with two examples of each.",
+    "Solve step by step: a train leaves at 9:40 and travels 245 km at 70 km/h. When does it arrive?",
+    "Write a short story (about 250 words) about a robot that learns to paint.",
+    "Translate into French: 'The meeting has been moved to Thursday afternoon because the manager is travelling.'",
+    "Give me a SQL query that returns the top 5 customers by total order value in 2025, with table definitions you assume.",
+    "What are the main causes of the French Revolution? Answer in five bullet points.",
+    "Write a bash script that finds the 10 largest files under a directory given as an argument.",
+    "Explain how gradient descent works, with the update rule and an intuition for the learning rate.",
+    "Draft a polite email declining a job offer, keeping the door open for the future.",
+    "Convert this JSON to YAML and explain any choices: {\"name\": \"demo\", \"ports\": [80, 443], \"env\": {\"DEBUG\": false}}",
+    "Write a Rust function that parses a comma-separated list of integers and returns the sum, handling errors.",
+    "Compare PostgreSQL and SQLite for a small web app in a table with five rows.",
+    "Summarise the theory of evolution by natural selection for a 12-year-old.",
+    "Write a haiku sequence of three haiku about the sea at night.",
+    "Explain what a race condition is, with a minimal example in Go and how to fix it.",
+    "Plan a three-day trip to Rome for someone interested in history and food.",
+    "Prove that the square root of 2 is irrational.",
+    "Write unit tests with pytest for a function is_palindrome(s) that ignores case and spaces.",
+    "What is the difference between a process and a thread? Give an analogy.",
+]
