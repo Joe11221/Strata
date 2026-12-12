@@ -1220,8 +1220,9 @@ struct Engine {
     struct Stage {
         std::mutex mu;
         std::condition_variable cv;
-        bool job = false, busy = false, copied = true, started = false;
+        bool job = false, busy = false, copied = true, started = false, quit = false;
         int T = 0, cur = 0;
+        std::thread th;
         int64_t p0 = 0;
     } stg;
     bool pipe = !(std::getenv("STRATA_G4_SPLIT_SYNC") && std::getenv("STRATA_G4_SPLIT_SYNC")[0] == '1');
@@ -1243,7 +1244,7 @@ struct Engine {
     }
     void stage_start() {
         stg.started = true;
-        std::thread([this] {
+        stg.th = std::thread([this] {
             Engine& b = *next;
             CK(cudaSetDevice(b.dev));
             for (;;) {
@@ -1251,7 +1252,8 @@ struct Engine {
                 int64_t p0;
                 {
                     std::unique_lock<std::mutex> lk(stg.mu);
-                    stg.cv.wait(lk, [&] { return stg.job; });
+                    stg.cv.wait(lk, [&] { return stg.job || stg.quit; });
+                    if (stg.quit) return;
                     T = stg.T;
                     p0 = stg.p0;
                     c = stg.cur;
@@ -1275,7 +1277,17 @@ struct Engine {
                 }
                 stg.cv.notify_all();
             }
-        }).detach();
+        });
+    }
+    ~Engine() {   // (the stage thread stops before the state it waits on goes)
+        if (!stg.started) return;
+        stage_drain();
+        {
+            std::lock_guard<std::mutex> lk(stg.mu);
+            stg.quit = true;
+        }
+        stg.cv.notify_all();
+        stg.th.join();
     }
     bool in_layers(int l) const { return l >= l0 && l < (l1 < 0 ? m->n_layer : l1); }
     float* bst = nullptr;     // A: a prompt chunk's expert rows by sorted entry (B's copied in), then summed in expert order
