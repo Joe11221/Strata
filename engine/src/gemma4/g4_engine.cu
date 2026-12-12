@@ -791,6 +791,55 @@ __global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t
 
 unsigned grid1(int64_t n, int b = 256) { return (unsigned) ((n + b - 1) / b); }
 
+/// Sampling on the GPU's side (Phase 2): each logits row's 64 largest values and their ids, sorted, so the host samples
+/// from 64 candidates instead of reading the whole row (the host sampler's own candidate set when top_k <= 64).
+/// In-place bitonic sort of n = 4096 (value, id) pairs in shared memory, largest first; block 256.
+__device__ void bitonic4096(float* v, int* id) {
+    constexpr int n = 4096;
+    for (int k = 2; k <= n; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const bool desc = (i & k) == 0;
+                    const bool sw = desc ? (v[i] < v[l] || (v[i] == v[l] && id[i] > id[l])) : (v[i] > v[l] || (v[i] == v[l] && id[i] < id[l]));
+                    if (sw) { const float t = v[i]; v[i] = v[l]; v[l] = t; const int u = id[i]; id[i] = id[l]; id[l] = u; }
+                }
+            }
+            __syncthreads();
+        }
+}
+/// Stage 1: block b of row r sorts vocab cells [b * 4096, ...) and keeps its 64 largest.  grid (ceil(n / 4096), rows).
+__global__ void __launch_bounds__(256) k_cand1(const float* lg, int n, float* cv, int* ci) {
+    __shared__ float v[4096];
+    __shared__ int id[4096];
+    const int b = blockIdx.x, r = blockIdx.y;
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
+        const int g = b * 4096 + i;
+        v[i] = g < n ? lg[(size_t) r * n + g] : -INFINITY;
+        id[i] = g < n ? g : 0x7fffffff;
+    }
+    __syncthreads();
+    bitonic4096(v, id);
+    if (threadIdx.x < 64) {
+        cv[((size_t) r * gridDim.x + b) * 64 + threadIdx.x] = v[threadIdx.x];
+        ci[((size_t) r * gridDim.x + b) * 64 + threadIdx.x] = id[threadIdx.x];
+    }
+}
+/// Stage 2: the row's nb x 64 candidates (nb <= 64) merged into its 64 largest.  grid (rows).
+__global__ void __launch_bounds__(256) k_cand2(const float* cv, const int* ci, int nb, float* ov, int* oi) {
+    __shared__ float v[4096];
+    __shared__ int id[4096];
+    const int r = blockIdx.x;
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
+        v[i] = i < nb * 64 ? cv[(size_t) r * nb * 64 + i] : -INFINITY;
+        id[i] = i < nb * 64 ? ci[(size_t) r * nb * 64 + i] : 0x7fffffff;
+    }
+    __syncthreads();
+    bitonic4096(v, id);
+    if (threadIdx.x < 64) { ov[(size_t) r * 64 + threadIdx.x] = v[threadIdx.x]; oi[(size_t) r * 64 + threadIdx.x] = id[threadIdx.x]; }
+}
+
 // ------------------------------------------------------------------------------------------------ the model
 struct Mat {
     const uint8_t* d = nullptr;   // device, GGUF blocks
@@ -1879,7 +1928,7 @@ struct Engine {
             return 1;
         }
         for (int64_t i = 0; i < n;) {
-            int64_t T = std::min<int64_t>(tmax, n - i);
+            int64_t T = std::min<int64_t>(slice > 0 ? std::min(tmax, slice) : tmax, n - i);
             if (ckpt_at > pos && ckpt_at < pos + T) T = ckpt_at - pos;   // a chunk boundary at the checkpoint
             for (int64_t b : split_at)                                    // STRATA_G4_SPLIT_AT (tests): more boundaries
                 if (b > pos && b < pos + T) T = b - pos;
@@ -1957,6 +2006,34 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
     }
 
+    // ---- sampling from the GPU's 64 candidates of a row (Phase 2): the host sampler's candidate set when top_k <= 64 and no
+    // penalties apply; the full row otherwise
+    float *cand_v = nullptr, *cand_ov = nullptr;
+    int *cand_i = nullptr, *cand_oi = nullptr;
+    float* h_cv = nullptr;
+    int* h_ci = nullptr;
+    void cand_init() {
+        const int nb = (m->vocab + 4095) / 4096;
+        cand_v = dalloc<float>((size_t) kGemmT * nb * 64); cand_i = dalloc<int>((size_t) kGemmT * nb * 64);
+        cand_ov = dalloc<float>((size_t) kGemmT * 64); cand_oi = dalloc<int>((size_t) kGemmT * 64);
+        CK(cudaMallocHost(&h_cv, (size_t) kGemmT * 64 * 4));
+        CK(cudaMallocHost(&h_ci, (size_t) kGemmT * 64 * 4));
+    }
+    /// Row `row`'s 64 largest logits (sorted, largest first) and their ids into v / id.
+    void host_cands(int row, std::vector<float>& v, std::vector<int32_t>& id) {
+        if (!cand_v) cand_init();
+        const int nb = (m->vocab + 4095) / 4096;
+        if (nb > 64) { std::fprintf(stderr, "strata-gemma4: vocabulary too large for the GPU candidates\n"); std::exit(1); }
+        k_cand1<<<dim3(nb, 1), 256, 0, st>>>(logits + (size_t) row * m->vocab, m->vocab, cand_v, cand_i);
+        k_cand2<<<1, 256, 0, st>>>(cand_v, cand_i, nb, cand_ov, cand_oi);
+        CK(cudaMemcpyAsync(h_cv, cand_ov, 64 * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(h_ci, cand_oi, 64 * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        v.assign(h_cv, h_cv + 64);
+        id.assign(h_ci, h_ci + 64);
+    }
+    int slice = 0;   // > 0: a prompt read's chunks are at most this long (other slots decode meanwhile)
+
     // ---- batch windows: the next token of several sessions in one forward (one row each)
     struct Row { int slot; int32_t tok; };
     std::map<int, cudaGraphExec_t> row_graphs;
@@ -1992,12 +2069,30 @@ struct Engine {
         // one decode step and one small prompt chunk on a scratch state (captures the one-token graph's kernels'
         // first-launch costs and cuBLAS's handles), then the state is cleared
         const int32_t t2[16] = {2, 105, 2364, 107, 9259, 236764, 106, 107, 105, 4368, 107, 2, 2, 2, 2, 2};
+        // every session's one-token graph, then the batch windows' graphs for 1 .. n_sess rows (none is captured later)
+        for (int s2 = 0; s2 < n_sess; ++s2) {
+            select(s2);
+            reset();
+            process(t2, 16, [](int64_t) {});
+            const int32_t one = 2;
+            process(&one, 1, [](int64_t) {});
+            (void) greedy();
+            sess[(size_t) s2].pos = pos;
+        }
+        if (n_sess > 1) {
+            std::vector<Row> rows((size_t) n_sess);
+            for (int nb = 1; nb <= n_sess; ++nb) {
+                for (int s2 = 0; s2 < nb; ++s2) rows[(size_t) s2] = {s2, 2};
+                step_rows(rows.data(), nb);
+            }
+        }
+        for (int s2 = 0; s2 < n_sess; ++s2) {
+            sess[(size_t) s2].pos = 0;
+            sess[(size_t) s2].live.clear();
+        }
+        select(0);
         reset();
-        process(t2, 16, [](int64_t) {});
-        const int32_t one = 2;
-        process(&one, 1, [](int64_t) {});
-        (void) greedy();
-        reset();
+        if (adapt_on()) { ad.rows = 0; std::fill(ad.score.begin(), ad.score.end(), 0.0); CK(cudaMemset(ad.d_cnt, 0, (size_t) m->n_layer * m->E * 8)); }
     }
 };
 
@@ -2032,6 +2127,34 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
         if ((r -= p[i]) <= 0) return idx[i];
     }
     return idx[keep - 1];
+}
+
+/// sample() over the GPU's 64 candidates (sorted, largest first): the same arithmetic on the same set when top_k <= 64
+/// and no penalty applies (cands_ok).
+bool cands_ok(const Sampling& s) {
+    return s.temperature > 0.f && s.repeat == 1.f && s.freq == 0.f && s.present == 0.f && (s.top_k > 0 ? s.top_k : 64) <= 64;
+}
+int sample_cands(const std::vector<float>& v, const std::vector<int32_t>& id, const Sampling& s, std::mt19937_64& rng) {
+    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) v.size()));
+    std::vector<double> p((size_t) kk);
+    const double mx = v[0];
+    double sum = 0;
+    for (int i = 0; i < kk; ++i) sum += (p[(size_t) i] = std::exp((v[(size_t) i] - mx) / s.temperature));
+    size_t keep = (size_t) kk;
+    double cum = 0;
+    for (size_t i = 0; i < (size_t) kk; ++i) {
+        if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
+        cum += p[i] / sum;
+        if (cum >= s.top_p) { keep = i + 1; break; }
+    }
+    keep = std::max<size_t>(1, keep);
+    double tot = 0;
+    for (size_t i = 0; i < keep; ++i) tot += p[i];
+    std::uniform_real_distribution<double> u(0.0, tot);
+    double r = u(rng);
+    for (size_t i = 0; i < keep; ++i)
+        if ((r -= p[i]) <= 0) return id[i];
+    return id[keep - 1];
 }
 
 std::vector<int32_t> parse_ids(const char* s) {
@@ -2074,6 +2197,33 @@ struct Serve {
     int n_active = 0;
     std::vector<float> lg;
     int read_windows = 1;
+    // Phase 2: while other slots decode, a read goes in slices of read_slice tokens, and after each slice the decoding slots
+    // get enough windows to hold `floor` tokens a second each (STRATA_G4_DECODE_FLOOR, 0: read_windows only)
+    int read_slice = 512;
+    double floor = 14.5;
+    std::vector<float> cv;
+    std::vector<int32_t> ci;
+    bool cand_check = std::getenv("STRATA_G4_CAND_CHECK") != nullptr;
+    long long cand_checked = 0, cand_bad = 0;
+    int pick(int row, const Sampling& smp, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+        if (cands_ok(smp)) {
+            E.host_cands(row, cv, ci);
+            if (cand_check) {   // STRATA_G4_CAND_CHECK=1 (tests): the GPU's 64 against the host's top 64 of the same row
+                E.host_logits(lg, row);
+                std::vector<int> idx(lg.size());
+                for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
+                std::partial_sort(idx.begin(), idx.begin() + 64, idx.end(), [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; });
+                int bad = 0;
+                for (int i = 0; i < 64; ++i) bad += lg[(size_t) idx[(size_t) i]] != cv[(size_t) i];
+                ++cand_checked;
+                cand_bad += bad != 0;
+                if (bad) std::fprintf(stderr, "strata-gemma4: GPU candidates differ from the host's top 64 in %d values\n", bad);
+            }
+            return sample_cands(cv, ci, smp, rng);
+        }
+        E.host_logits(lg, row);
+        return sample(lg, smp, hist, rng);
+    }
     int64_t ckpt_margin = 16;   // the checkpoint a prompt leaves: this many tokens before its end
 
     bool trace = std::getenv("STRATA_G4_TRACE") != nullptr;   // tests: each emitted token's top-2 logprobs on stderr
@@ -2091,6 +2241,8 @@ struct Serve {
     }
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_G4_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+        if (const char* v = std::getenv("STRATA_G4_READ_SLICE")) read_slice = std::max(0, std::atoi(v));
+        if (const char* v = std::getenv("STRATA_G4_DECODE_FLOOR")) floor = std::max(0.0, std::atof(v));
         if (const char* v = std::getenv("STRATA_G4_CKPT_MARGIN")) ckpt_margin = std::max(1, std::atoi(v));
     }
 
@@ -2123,12 +2275,8 @@ struct Serve {
             Engine::Sess& ss = E.sess[(size_t) b];
             ss.live.push_back(sl.x);
             int y;
-            if (sl.smp.needs_logits()) {
-                E.host_logits(lg, (int) r);
-                y = sample(lg, sl.smp, sl.hist, sl.rng);
-            } else {
-                y = E.rows_pick[r];
-            }
+            if (sl.smp.needs_logits()) y = pick((int) r, sl.smp, sl.hist, sl.rng);
+            else y = E.rows_pick[r];
             trace_tok("BT", (int) r, y);
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
@@ -2263,19 +2411,27 @@ struct Serve {
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         const int64_t ck_at = (int64_t) ids.size() - ckpt_margin;   // a checkpoint shortly before the prompt's end
         bool cancelled = false;
+        E.slice = n_active > 0 ? read_slice : 0;
+        Clock::time_point t_slice = Clock::now();
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
             std::fflush(stdout);
             if (n_active > 0 && done < fresh) {
                 poll_control();
-                for (int w = 0; w < read_windows && n_active > 0; ++w) window();
+                // the decode floor: as many windows as the slice took, times the floor rate (at least read_windows)
+                const int want = floor > 0 ? (int) std::ceil(ms_since(t_slice) / 1000.0 * floor) : 0;
+                const int nw = std::min(256, std::max(read_windows, want));
+                for (int w = 0; w < nw && n_active > 0; ++w) window();
             } else {
                 poll_control();
             }
+            E.slice = n_active > 0 ? read_slice : 0;
+            t_slice = Clock::now();
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         }, ck_at > (int64_t) reuse ? ck_at : -1);
+        E.slice = 0;
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
@@ -2293,10 +2449,7 @@ struct Serve {
         const char* finish = "length";
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
-            if (smp.needs_logits()) {
-                E.host_logits(lg);
-                nx = sample(lg, smp, hist, rng);
-            }
+            if (smp.needs_logits()) nx = pick(0, smp, hist, rng);
             trace_tok("T", 0, nx);
             std::printf("T %d\n", nx);
             ++produced;
@@ -2329,10 +2482,7 @@ struct Serve {
         }
         bool need_sample = smp.needs_logits();
         for (;;) {
-            if (need_sample) {
-                E.host_logits(lg);
-                nx = sample(lg, smp, hist, rng);
-            }
+            if (need_sample) nx = pick(0, smp, hist, rng);
             need_sample = smp.needs_logits();
             trace_tok("T", 0, nx);
             std::printf("T %d\n", nx);
@@ -2627,6 +2777,10 @@ int strata::gemma4::run(int argc, char** argv) {
     if (model.empty()) { std::fprintf(stderr, "strata-gemma4: --model is required\n"); return 2; }
     if ((chunk != 0 && chunk <= kGemmT) || chunk > 4096 || ctx < 1024) { std::fprintf(stderr, "strata-gemma4: bad --chunk (9 .. 4096) / --max-context (>= 1024)\n"); return 2; }
     const int n_sess = std::max({1, batch, bench_rows});
+    if (n_sess > kGemmT) {
+        std::fprintf(stderr, "strata-gemma4: --batch %d: this engine decodes at most %d slots together\n", n_sess, kGemmT);
+        return 2;
+    }
     Model m;
     const auto t0 = Clock::now();
     try {
