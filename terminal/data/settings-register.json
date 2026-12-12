@@ -12190,7 +12190,7 @@
    "last_date": "2026-12-11",
    "status": "research",
    "owner": "gemma4",
-   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; the decode rate in tok/s each decoding slot keeps while another slot reads a long prompt (default 15; 0 = no floor, the read takes every window).",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; the decode rate in tok/s each decoding slot keeps while another slot reads a long prompt (default 15.5, which measured 14.7-15.1 tok/s per decoder beside a 24K read on a P100; 0 = no floor, the read takes every window).",
    "retire_after": "",
    "retired_in": ""
   },

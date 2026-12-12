@@ -2200,7 +2200,7 @@ struct Serve {
     // Phase 2: while other slots decode, a read goes in slices of read_slice tokens, and after each slice the decoding slots
     // get enough windows to hold `floor` tokens a second each (STRATA_G4_DECODE_FLOOR, 0: read_windows only)
     int read_slice = 512;
-    double floor = 15.0;   // (14.5 measured 13.9-14.1 tok/s per decoder beside a 24K read: 15 for >= 14.5)
+    double floor = 15.5;   // measured per decoder beside a 24K read: 14.5 -> 13.9-14.1, 15 -> 14.4, 15.5 -> 14.7-15.1 tok/s (target >= 14.5)
     std::vector<float> cand_vals;
     std::vector<int32_t> cand_ids;
     bool cand_check = std::getenv("STRATA_G4_CAND_CHECK") != nullptr;
