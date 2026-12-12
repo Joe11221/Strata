@@ -42,6 +42,11 @@ ARG BUILD_HY4=1
 ARG BUILD_INKLING=1
 # Ling-3.2-Air (strata-ling32): off until it is released; it is built for the architectures of CUDA_ARCHITECTURES that are 75 or newer (Turing runs the SIMT kernels; the tensor-core paths are sm_80+)
 ARG BUILD_LING32=0
+# Gemma 4 26B-A4B (strata-gemma4, docs/GEMMA4.md): off by default; BUILD_GEMMA4=1 builds it (CUDA, the architectures above; for P100 / V100 use the
+# CUDA 12 image) into /opt/strata/gemma4 with its libraries and the shipped expert profile beside it - point STRATA_GEMMA4_ENGINE there
+ARG BUILD_GEMMA4=0
+# compile jobs (empty: nproc); a shared machine gives fewer
+ARG BUILD_JOBS=
 ARG ENGINE_VERSION=
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
 # ggml comes from the vendored engine/third_party/strata-ggml; strata-vision is Strata's own reader (terminal/tools/vision/own): nothing is downloaded
@@ -51,23 +56,30 @@ RUN set -e; \
     sm60=OFF; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -lt 75 ]; then sm60=ON; fi; done; \
     hy4=OFF; [ "$BUILD_HY4" = "1" ] && hy4=ON || true; \
     ink=OFF; [ "$BUILD_INKLING" = "1" ] && ink=ON || true; \
+    g4=OFF; [ "$BUILD_GEMMA4" = "1" ] && g4=ON || true; \
     ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 75 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
-        -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
+        -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON -DSTRATA_BUILD_GEMMA4=$g4 \
         "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
     . tools/packaging/engine_targets.sh; targets=$(engine_targets /venv/bin/cmake build); \
     [ "$BUILD_HY4" = "1" ] && targets="$targets strata-hy4" || true; \
     [ "$BUILD_INKLING" = "1" ] && targets="$targets strata-inkling" || true; \
     [ "$BUILD_LING32" = "1" ] && targets="$targets strata-ling32" || true; \
-    /venv/bin/cmake --build build --target $targets -j "$(nproc)"; \
+    [ "$BUILD_GEMMA4" = "1" ] && targets="$targets strata-gemma4" || true; \
+    /venv/bin/cmake --build build --target $targets -j "${BUILD_JOBS:-$(nproc)}"; \
     if [ "$BUILD_VISION" = "1" ]; then \
       /venv/bin/cmake -G Ninja -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release \
           -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
-      /venv/bin/cmake --build build-vision --target strata-vision -j "$(nproc)"; \
+      /venv/bin/cmake --build build-vision --target strata-vision -j "${BUILD_JOBS:-$(nproc)}"; \
     fi
 RUN set -e; \
-    mkdir -p /stage /engine /shapes; \
+    mkdir -p /stage /engine /shapes /gemma4; \
+    if [ "$BUILD_GEMMA4" = "1" ]; then \
+      cp build/strata-gemma4 /gemma4/; \
+      cp terminal/data/gemma4-26b-a4b-expert-profile.strp terminal/data/gemma4-26b-a4b-expert-profile.json /gemma4/; \
+      python3 tools/packaging/collect_libs.py --binary build/strata-gemma4 --search /usr/local/cuda/lib64 --out /gemma4 --also 'libcublasLt.so*'; \
+    fi; \
     cp build/strata /stage/; \
     [ -f build/libstrata_kq.so ] && cp build/libstrata_kq.so /stage/ || true; \
     [ -f build-vision/bin/strata-vision ] && cp build-vision/bin/strata-vision /stage/ || true; \
@@ -148,6 +160,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certifi
 COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
 COPY --from=engine-build /engine/ /opt/strata/components/engine/
 COPY --from=engine-build /shapes/ /opt/strata/components/shapes/
+COPY --from=engine-build /gemma4/ /opt/strata/gemma4/
 COPY tools/docker/entrypoint.sh tools/docker/healthcheck.sh /opt/strata/
 COPY tools/docker/strata-wrapper.sh /usr/local/bin/strata
 RUN chmod 0755 /opt/strata/entrypoint.sh /opt/strata/healthcheck.sh /usr/local/bin/strata
