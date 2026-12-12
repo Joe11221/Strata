@@ -1321,8 +1321,8 @@ struct Engine {
         long long rows_cpu = 0, rows_ram = 0, calls = 0, seen_cpu = 0, seen_ram = 0, seen_calls = 0;
         double ms = 0, ms_wait = 0, seen_ms = 0, seen_wait = 0;
         int threads = 0, n_cpu = 0, n_ram = 0;
-    } pl;
-    bool pool_on() const { return pl.pool != nullptr; }
+    } xpl;
+    bool pool_on() const { return xpl.pool != nullptr; }
     /// After the experts are placed: the pool (`threads` CPU threads in all, the host thread one of them) and the split of the
     /// experts in pinned RAM (pcie_frac of them read by the GPU, the rest the CPU's, in `rank` order).  "" or the error.
     std::string pool_init(int threads, double pcie_frac, const std::vector<std::pair<int, int>>& rank) {
@@ -1330,14 +1330,14 @@ struct Engine {
         const int L = m->n_layer, E = m->E, N = m->N, FFE = m->FFE, Kx = m->Kx;
         std::string err;
         if (!C::native_experts_available()) return "--expert-pool: this build has no ggml-cpu expert rows";
-        if (!C::native_fmt(2, 2, N, FFE, pl.fmt, err)) return "--expert-pool: " + err;
-        pl.fmt.act_fn = 1;
+        if (!C::native_fmt(2, 2, N, FFE, xpl.fmt, err)) return "--expert-pool: " + err;
+        xpl.fmt.act_fn = 1;
         const Layer& y0 = m->layers[0];
-        if (pl.fmt.up_off != y0.gu_bytes / 2 || pl.fmt.down_off != y0.gu_bytes || pl.fmt.bytes != y0.gu_bytes + y0.dn_bytes)
+        if (xpl.fmt.up_off != y0.gu_bytes / 2 || xpl.fmt.down_off != y0.gu_bytes || xpl.fmt.bytes != y0.gu_bytes + y0.dn_bytes)
             return "--expert-pool: the CPU rows' layout is not the placed experts' [gate | up | down]";
         if ((size_t) N > C::kNativeActBytes / 34 * 32 || (size_t) FFE > C::kNativeHBytes / 34 * 32)
             return "--expert-pool: this model's activations do not fit the pool's buffers";
-        pl.cpu.assign((size_t) L, std::vector<uint8_t>((size_t) E, 0));
+        xpl.cpu.assign((size_t) L, std::vector<uint8_t>((size_t) E, 0));
         int j = 0;
         const double c = 1.0 - std::min(1.0, std::max(0.0, pcie_frac));   // the CPU's share
         for (const auto& pr2 : rank) {
@@ -1345,29 +1345,29 @@ struct Engine {
             if (y.resident[(size_t) pr2.second] || !y.hblob[(size_t) pr2.second]) continue;
             const bool on_cpu = std::floor((j + 1) * c) > std::floor(j * c);
             ++j;
-            pl.cpu[(size_t) pr2.first][(size_t) pr2.second] = on_cpu ? 1 : 0;
-            (on_cpu ? pl.n_cpu : pl.n_ram) += 1;
+            xpl.cpu[(size_t) pr2.first][(size_t) pr2.second] = on_cpu ? 1 : 0;
+            (on_cpu ? xpl.n_cpu : xpl.n_ram) += 1;
         }
         // the decode tables: the CPU's experts null (the GPU kernels skip them); the prompt keeps reading them from RAM
         for (int l = 0; l < L; ++l) {
             Layer& y = const_cast<Layer&>(m->layers[(size_t) l]);
             std::vector<const uint8_t*> g = y.gu_p, d = y.dn_p;
             for (int e = 0; e < E; ++e)
-                if (pl.cpu[(size_t) l][(size_t) e]) g[(size_t) e] = d[(size_t) e] = nullptr;
+                if (xpl.cpu[(size_t) l][(size_t) e]) g[(size_t) e] = d[(size_t) e] = nullptr;
             CK(cudaMemcpy(const_cast<const uint8_t**>(y.d_gu_p), g.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
             CK(cudaMemcpy(const_cast<const uint8_t**>(y.d_dn_p), d.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
         }
         const size_t ne = (size_t) kGemmT * Kx;
-        CK(cudaMallocHost(&pl.h_ids, ne * 4));
-        CK(cudaMallocHost(&pl.h_miss, ne * 4));
-        CK(cudaMallocHost(&pl.h_h2, (size_t) kGemmT * N * 4));
-        CK(cudaMallocHost(&pl.out, ne * N * 4));
-        pl.acts = static_cast<uint8_t*>(std::malloc((size_t) kGemmT * C::kNativeActBytes));
-        pl.d_out = dalloc<float>(ne * N);
-        pl.d_miss = dalloc<int32_t>(ne);
-        CK(cudaEventCreateWithFlags(&pl.ev_route, cudaEventDisableTiming));
-        pl.threads = std::max(1, threads);
-        pl.pool = std::make_unique<C::ExpertPool>(pl.threads - 1, true, true);
+        CK(cudaMallocHost(&xpl.h_ids, ne * 4));
+        CK(cudaMallocHost(&xpl.h_miss, ne * 4));
+        CK(cudaMallocHost(&xpl.h_h2, (size_t) kGemmT * N * 4));
+        CK(cudaMallocHost(&xpl.out, ne * N * 4));
+        xpl.acts = static_cast<uint8_t*>(std::malloc((size_t) kGemmT * C::kNativeActBytes));
+        xpl.d_out = dalloc<float>(ne * N);
+        xpl.d_miss = dalloc<int32_t>(ne);
+        CK(cudaEventCreateWithFlags(&xpl.ev_route, cudaEventDisableTiming));
+        xpl.threads = std::max(1, threads);
+        xpl.pool = std::make_unique<C::ExpertPool>(xpl.threads - 1, true, true);
         use_graph = false;   // (host work in every decode layer)
         return {};
     }
@@ -1377,48 +1377,48 @@ struct Engine {
         const int N = m->N, Kx = m->Kx, n_ent = T * Kx;
         const Layer& L = m->layers[(size_t) li];
         const auto t0 = Clock::now();
-        CK(cudaEventSynchronize(pl.ev_route));   // the routing and the experts' input are on the host
-        pl.ms_wait += ms_since(t0);
-        pl.jobs.clear();
+        CK(cudaEventSynchronize(xpl.ev_route));   // the routing and the experts' input are on the host
+        xpl.ms_wait += ms_since(t0);
+        xpl.jobs.clear();
         bool quantized[kGemmT] = {};
         int open[256];
         std::fill(std::begin(open), std::end(open), -1);
         int n_cpu = 0;
-        const std::vector<uint8_t>& own = pl.cpu[(size_t) li];
+        const std::vector<uint8_t>& own = xpl.cpu[(size_t) li];
         for (int e = 0; e < n_ent; ++e) {
-            const int x = pl.h_ids[e];
+            const int x = xpl.h_ids[e];
             const bool miss = own[(size_t) x] != 0;
-            pl.h_miss[e] = miss ? 1 : 0;
+            xpl.h_miss[e] = miss ? 1 : 0;
             if (!miss) {
-                if (!L.resident[(size_t) x]) ++pl.rows_ram;
+                if (!L.resident[(size_t) x]) ++xpl.rows_ram;
                 continue;
             }
             ++n_cpu;
             const int t = e / Kx;
             if (!quantized[t]) {
-                C::native_quant_act(pl.fmt, pl.h_h2 + (size_t) t * N, pl.acts + (size_t) t * C::kNativeActBytes);
+                C::native_quant_act(xpl.fmt, xpl.h_h2 + (size_t) t * N, xpl.acts + (size_t) t * C::kNativeActBytes);
                 quantized[t] = true;
             }
             int& o = open[x];
-            if (o < 0 || pl.jobs[(size_t) o].nt == C::MAXT) {
+            if (o < 0 || xpl.jobs[(size_t) o].nt == C::MAXT) {
                 C::ExpertJobMulti jb;
                 jb.blob = L.hblob[(size_t) x];
-                pl.jobs.push_back(jb);
-                o = (int) pl.jobs.size() - 1;
+                xpl.jobs.push_back(jb);
+                o = (int) xpl.jobs.size() - 1;
             }
-            C::ExpertJobMulti& jb = pl.jobs[(size_t) o];
-            jb.nact[jb.nt] = pl.acts + (size_t) t * C::kNativeActBytes;
-            jb.out[jb.nt] = pl.out + (size_t) e * N;
+            C::ExpertJobMulti& jb = xpl.jobs[(size_t) o];
+            jb.nact[jb.nt] = xpl.acts + (size_t) t * C::kNativeActBytes;
+            jb.out[jb.nt] = xpl.out + (size_t) e * N;
             ++jb.nt;
         }
-        if (!pl.jobs.empty()) pl.pool->run_split_multi_native(pl.fmt, pl.jobs.data(), (int) pl.jobs.size());
-        pl.rows_cpu += n_cpu;
-        ++pl.calls;
-        pl.ms += ms_since(t0);
+        if (!xpl.jobs.empty()) xpl.pool->run_split_multi_native(xpl.fmt, xpl.jobs.data(), (int) xpl.jobs.size());
+        xpl.rows_cpu += n_cpu;
+        ++xpl.calls;
+        xpl.ms += ms_since(t0);
         if (n_cpu == 0) return;
-        CK(cudaMemcpyAsync(pl.d_out, pl.out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(pl.d_miss, pl.h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
-        k_merge_cpu<<<n_ent, 256, 0, st>>>(parts, pl.d_out, pl.d_miss, N);
+        CK(cudaMemcpyAsync(xpl.d_out, xpl.out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(xpl.d_miss, xpl.h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+        k_merge_cpu<<<n_ent, 256, 0, st>>>(parts, xpl.d_out, xpl.d_miss, N);
     }
 #else
     bool pool_on() const { return false; }
@@ -1967,9 +1967,9 @@ struct Engine {
         }
 #if defined(STRATA_G4_CPU_POOL)
         if (pool_on() && !big) {   // --expert-pool: the routing and the experts' input to the host, before the dense FFN
-            CK(cudaMemcpyAsync(pl.h_ids, ids, (size_t) T * Kx * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(pl.h_h2, h2, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaEventRecord(pl.ev_route, st));
+            CK(cudaMemcpyAsync(xpl.h_ids, ids, (size_t) T * Kx * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(xpl.h_h2, h2, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaEventRecord(xpl.ev_route, st));
         }
 #endif
         // --peer-device, a prompt chunk: the experts sorted first, so B works beside A's dense FFN and A's experts
@@ -2285,16 +2285,16 @@ struct Engine {
         std::string out = b;
 #if defined(STRATA_G4_CPU_POOL)
         if (pool_on()) {   // the misses: on the CPU pool / read by the GPU from RAM; the host's time per layer call
-            const long long rc = pl.rows_cpu - pl.seen_cpu, rg = pl.rows_ram - pl.seen_ram, nc = pl.calls - pl.seen_calls;
-            const double ms = pl.ms - pl.seen_ms, mw = pl.ms_wait - pl.seen_wait;
+            const long long rc = xpl.rows_cpu - xpl.seen_cpu, rg = xpl.rows_ram - xpl.seen_ram, nc = xpl.calls - xpl.seen_calls;
+            const double ms = xpl.ms - xpl.seen_ms, mw = xpl.ms_wait - xpl.seen_wait;
             std::snprintf(b, sizeof b, "; misses: %lld rows on the CPU pool, %lld read from RAM by the GPU; pool %.2f ms a layer "
                           "(%.2f of it waiting for the routing)", rc, rg, nc ? ms / nc : 0.0, nc ? mw / nc : 0.0);
             out += b;
-            pl.seen_cpu = pl.rows_cpu;
-            pl.seen_ram = pl.rows_ram;
-            pl.seen_calls = pl.calls;
-            pl.seen_ms = pl.ms;
-            pl.seen_wait = pl.ms_wait;
+            xpl.seen_cpu = xpl.rows_cpu;
+            xpl.seen_ram = xpl.rows_ram;
+            xpl.seen_calls = xpl.calls;
+            xpl.seen_ms = xpl.ms;
+            xpl.seen_wait = xpl.ms_wait;
         }
 #endif
         return out;
@@ -3791,7 +3791,7 @@ int strata::gemma4::run(int argc, char** argv) {
             if (!pe2.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", pe2.c_str()); return 1; }
             std::fprintf(stderr, "strata-gemma4: --expert-pool on: %d threads (the host one of them; %s), the experts in RAM: %d on the CPU "
                          "pool (GELU rows, ggml-cpu's Q4_0 dot), %d read by the GPU (--pcie-frac %.2f); decode without graphs\n",
-                         E.pl.threads, E.pl.pool->placement_line().c_str(), E.pl.n_cpu, E.pl.n_ram, pcie_frac);
+                         E.xpl.threads, E.xpl.pool->placement_line().c_str(), E.xpl.n_cpu, E.xpl.n_ram, pcie_frac);
         }
 #endif
         CK(cudaMemGetInfo(&fr, &tot));
