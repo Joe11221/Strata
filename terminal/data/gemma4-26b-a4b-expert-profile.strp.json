@@ -1,0 +1,33 @@
+{
+ "format": "STRP v1",
+ "layers": 30,
+ "experts": 128,
+ "pairs": 3840,
+ "sha256": "e43b4abf23f5d3e84f258b4c435788534e75cd90d5dace2d6fcf9b6fddb0fce0",
+ "inputs": [
+  {
+   "file": "corpus.strp.counts",
+   "decode_picks": 4929840
+  },
+  {
+   "file": "agent.strp.counts",
+   "decode_picks": 841920
+  },
+  {
+   "file": "/work/g4-p0/decode.strp.counts",
+   "decode_picks": 2555520
+  }
+ ],
+ "decode_picks": 8327280,
+ "prompt_picks": 8602320,
+ "model": "gemma-4-26B_q4_0-it.gguf (google/gemma-4-26B-A4B-it-qat-q4_0-gguf, 14439363584 bytes)",
+ "engine": "strata-gemma4 sha256 7d61b45250007a461e966c5caa44644d4bb1f0692e3b7712eed9e8550ab73006 (gemma4-engine 99d5cce3a), --tokens-file --n 512 --stop-eos --dump-expert-profile, greedy",
+ "corpus": [
+  "tools/bench/profile_corpus.json: 45 prompts, 20541 decode rows",
+  "terminal/tools/gemma4/g4_calib.py AGENT: 12 agent/coding transcripts over this repository files, 3500 decode rows",
+  "terminal/tools/gemma4/g4_prompts.py P0 (20) + the 12 M2 check prompts: 10648 decode rows"
+ ],
+ "tokenizer": "terminal/tools/gemma4_tokenizer.py (corpus, agent); llama.cpp llama-tokenize b10660 (P0, M2)",
+ "ranking": "decode picks, prompt picks break ties",
+ "built": "2026-12-12"
+}
