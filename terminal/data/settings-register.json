@@ -5412,7 +5412,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 697,
+     "line": 733,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -8907,13 +8907,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 850,
+     "line": 886,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 990,
+     "line": 1026,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -11996,7 +11996,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3442,
+     "line": 3995,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 4007,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12015,8 +12021,8 @@
    "first_commit": "be6ae1ddc0",
    "first_date": "2026-12-11",
    "since": null,
-   "last_commit": "73282dce29",
-   "last_date": "2026-12-11",
+   "last_commit": "46c73501d7",
+   "last_date": "2026-12-12",
    "status": "research",
    "owner": "gemma4",
    "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; attention in fp32 for checks: 1 = P.V, 2 = Q.K, 3 = both (default 0, fp16 with fp32 accumulation).",
@@ -12031,7 +12037,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1457,
+     "line": 1878,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12064,13 +12070,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3742,
+     "line": 4359,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3742,
+     "line": 4359,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12103,7 +12109,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2639,
+     "line": 3155,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12136,7 +12142,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2679,
+     "line": 3195,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12169,7 +12175,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2678,
+     "line": 3194,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12204,13 +12210,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1562,
+     "line": 1996,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1562,
+     "line": 1996,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12238,6 +12244,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_G4_KV_RES_ANY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 4006,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "46c73501d7",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "46c73501d7",
+   "last_date": "2026-12-12",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: --kv-resident is taken at a context of 32K or less (refused there otherwise: it only slows decode), for tests.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_G4_NO_REUSE",
    "backends": [
     "cuda-hip"
@@ -12245,7 +12284,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2793,
+     "line": 3309,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12278,7 +12317,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1705,
+     "line": 2156,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12311,7 +12350,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2677,
+     "line": 3193,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12344,7 +12383,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2676,
+     "line": 3192,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12377,13 +12416,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1585,
+     "line": 2019,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1585,
+     "line": 2019,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12416,13 +12455,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1131,
+     "line": 1172,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1131,
+     "line": 1172,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12455,13 +12494,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1655,
+     "line": 2098,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1655,
+     "line": 2098,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12494,7 +12533,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3732,
+     "line": 4349,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12527,13 +12566,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1228,
+     "line": 1269,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1228,
+     "line": 1269,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12566,13 +12605,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3772,
+     "line": 4389,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3772,
+     "line": 4389,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12605,7 +12644,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2662,
+     "line": 3178,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13991,7 +14030,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3493,
+     "line": 4084,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36521,7 +36560,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 732,
+     "line": 768,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -36589,7 +36628,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 741,
+     "line": 777,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -36622,7 +36661,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 745,
+     "line": 781,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -36779,7 +36818,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 920,
+     "line": 956,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -37249,13 +37288,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 767,
+     "line": 803,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 921,
+     "line": 957,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -37298,13 +37337,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 772,
+     "line": 808,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 932,
+     "line": 968,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -48631,13 +48670,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 850,
+     "line": 886,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 990,
+     "line": 1026,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -48671,13 +48710,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 692,
+     "line": 728,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 970,
+     "line": 1006,
      "backend": "cpu",
      "fn": "getenv"
     },
@@ -48724,7 +48763,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 684,
+     "line": 720,
      "backend": "cpu",
      "fn": "getenv"
     },
@@ -48771,7 +48810,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 919,
+     "line": 955,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -48804,7 +48843,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 731,
+     "line": 767,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -48837,7 +48876,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 676,
+     "line": 712,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -48870,7 +48909,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 713,
+     "line": 749,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -48936,13 +48975,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 771,
+     "line": 807,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 931,
+     "line": 967,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -49251,13 +49290,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 843,
+     "line": 879,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 983,
+     "line": 1019,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -49292,13 +49331,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 836,
+     "line": 872,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 978,
+     "line": 1014,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -49333,7 +49372,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 951,
+     "line": 987,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -51990,7 +52029,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2953,
+     "line": 3488,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -66237,7 +66276,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 952,
+     "line": 988,
      "backend": "cpu",
      "fn": "getenv"
     }
