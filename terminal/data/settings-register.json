@@ -12203,6 +12203,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_G4_HGEMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1759,
+     "backend": "cuda-hip",
+     "fn": "card_env"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1864,
+     "backend": "cuda-hip",
+     "fn": "card_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/GEMMA4_DECISIONS.md:34"
+   ],
+   "first_commit": "17f9e49eba",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "625ae07d4d",
+   "last_date": "2026-12-12",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: prompt GEMMs in fp16 with fp16 accumulation (faster on P100: pp16384 621 vs 505 tok/s; a precision change, the owner decides; default off). Phase 5: decided per card - 1 / on: the Pascal cards only (where it was measured), all: every card, or a list such as sm60,sm70.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_G4_KV_RES_ANY",
    "backends": [
     "cuda-hip"
@@ -12263,11 +12304,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "02ee2d8cff",
+   "first_date": "2026-12-12",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "02ee2d8cff",
+   "last_date": "2026-12-12",
    "status": "research",
    "owner": "gemma4",
    "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: --peer-device / --layer-split take the path for cards without peer access (staged peer copies, decode without graphs) on any pair, for tests.",
@@ -12403,6 +12444,39 @@
    "status": "research",
    "owner": "gemma4",
    "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; the least decode windows between read slices (default 1, 0-64); the decode floor can ask for more.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_SGEMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1865,
+     "backend": "cuda-hip",
+     "fn": "card_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5634416e1f",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "625ae07d4d",
+   "last_date": "2026-12-12",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: prompt GEMMs in fp32 (a reference for checks; off). Phase 5: decided per card - 1 / on: the Pascal cards only (where it was measured), all: every card, or a list such as sm60,sm70.",
    "retire_after": "",
    "retired_in": ""
   },

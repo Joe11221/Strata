@@ -899,7 +899,7 @@ __global__ void __launch_bounds__(256) k_cand2(const float* cv, const int* ci, i
 /// Phase 5: a card-dependent switch decided per device (a mixed pair must not run one card's choice on the other).  The
 /// variable's value: unset / 0 / off: no card; 1 / on: the Pascal cards (compute capability 6.x, where it was measured);
 /// all: every card; else a list such as "sm60,sm70": those compute capabilities.
-bool card_switch(const char* name, int cc) {
+bool card_env(const char* name, int cc) {
     const char* v = std::getenv(name);
     if (!v || !v[0] || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return false;
     if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0) return cc / 10 == 6;
@@ -1756,7 +1756,7 @@ struct Engine {
         pr.p2p = ok != 0 && !std::getenv("STRATA_G4_NO_P2P");   // (Phase 5: without it, B's rows reach A through staged peer copies;
                                                                 // decode without graphs.  STRATA_G4_NO_P2P=1, tests: that path on any pair)
         pr.cc = device_cc(dev);
-        pr.hgemm = card_switch("STRATA_G4_HGEMM", pr.cc);   // (B's own card)
+        pr.hgemm = card_env("STRATA_G4_HGEMM", pr.cc);   // (B's own card)
         if (sgemm) return "--peer-device does not take STRATA_G4_SGEMM";
         const size_t T = (size_t) tmax, N = (size_t) m->N, Kx = (size_t) m->Kx, FFE = (size_t) m->FFE;
         // A: the staging of a prompt chunk's expert rows, and the decode step's expert inputs
@@ -1861,8 +1861,8 @@ struct Engine {
         size_t fr0 = 0, tot = 0;
         CK(cudaGetDevice(&dev));
         cc = device_cc(dev);
-        hgemm = card_switch("STRATA_G4_HGEMM", cc);   // (Phase 5: per card)
-        sgemm = card_switch("STRATA_G4_SGEMM", cc);
+        hgemm = card_env("STRATA_G4_HGEMM", cc);   // (Phase 5: per card)
+        sgemm = card_env("STRATA_G4_SGEMM", cc);
         if (l1 < 0) l1 = m->n_layer;
         CK(cudaMemGetInfo(&fr0, &tot));
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
