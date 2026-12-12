@@ -791,6 +791,13 @@ __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss,
     if (!miss[e]) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = cpu[(size_t) e * n + i];
 }
+/// --peer-device without peer access: card B's rows (copied into A's `xp`) into the decode batch's parts - entry e's row
+/// when its expert is B's (null in A's table).  grid (n entries), block 256.
+__global__ void k_merge_peer(float* parts, const float* xp, const int32_t* ids, const uint8_t* const* tab, int n) {
+    const int e = blockIdx.x;
+    if (tab[ids[e]]) return;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = xp[(size_t) e * n + i];
+}
 __global__ void k_fill(float* x, float v, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = v;
@@ -889,6 +896,24 @@ __global__ void __launch_bounds__(256) k_cand2(const float* cv, const int* ci, i
 }
 
 // ------------------------------------------------------------------------------------------------ the model
+/// Phase 5: a card-dependent switch decided per device (a mixed pair must not run one card's choice on the other).  The
+/// variable's value: unset / 0 / off: no card; 1 / on: the Pascal cards (compute capability 6.x, where it was measured);
+/// all: every card; else a list such as "sm60,sm70": those compute capabilities.
+bool card_switch(const char* name, int cc) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0] || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return false;
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0) return cc / 10 == 6;
+    if (std::strcmp(v, "all") == 0) return true;
+    const std::string list = std::string(",") + v + ",", want = ",sm" + std::to_string(cc) + ",";
+    return list.find(want) != std::string::npos;
+}
+int device_cc(int dev) {
+    int a = 0, b = 0;
+    CK(cudaDeviceGetAttribute(&a, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&b, cudaDevAttrComputeCapabilityMinor, dev));
+    return a * 10 + b;
+}
+
 struct Mat {
     const uint8_t* d = nullptr;   // device, GGUF blocks
     int type = -1;
@@ -1229,7 +1254,9 @@ struct Engine {
     // into its own buffer and copies each expert's rows into A's staging, and A sums every expert's rows in expert order:
     // the same products (same kernels, same card type) summed in the same order - the single-card logits, bit for bit
     struct Peer {
-        int dev = -1, dev_a = 0;
+        int dev = -1, dev_a = 0, cc = 0;
+        bool hgemm = false, p2p = true;   // (B's own HGEMM choice; peer access between the cards)
+        float* parts_b = nullptr;          // no peer access: B's down rows here, then copied to A's parts_x
         cudaStream_t st = nullptr, cs = nullptr;   // compute; the copies of a prompt chunk's rows to A
         cublasHandle_t blas = nullptr;
         strata::prefill::Gemm gemm;
@@ -1253,6 +1280,8 @@ struct Engine {
     // index and saves / restores its own ring at the same positions.
     int l0 = 0, l1 = -1;       // this engine's layers [l0, l1) (l1 = n_layer when -1)
     int dev = 0;               // its CUDA device
+    int cc = 0;                // its compute capability (10 major + minor)
+    bool p2p = true;           // --layer-split / --peer-device: the two cards reach each other's memory (else staged copies)
     Engine* next = nullptr;
     cudaEvent_t ev_hand = nullptr, ev_back = nullptr, ev_copied = nullptr;
     // A prompt chunk's card-B part on a host thread of its own (card B's expert sort waits for B on the host), so A reads
@@ -1707,6 +1736,7 @@ struct Engine {
 #else
     bool pool_on() const { return false; }
 #endif
+    float* parts_x = nullptr;   // A: card B's decode rows when the cards have no peer access (merged into parts)
     float* bst = nullptr;     // A: a prompt chunk's expert rows by sorted entry (B's copied in), then summed in expert order
     uint8_t* xq2 = nullptr;   // A: a decode step's expert inputs (quantized before the dense FFN, which B overlaps)
     bool peer_on() const { return pr.dev >= 0; }
@@ -1723,26 +1753,28 @@ struct Engine {
         if (dev < 0 || dev >= n || dev == pr.dev_a) return "--peer-device " + std::to_string(dev) + ": not another CUDA device of this process";
         int ok = 0;
         CK(cudaDeviceCanAccessPeer(&ok, dev, pr.dev_a));
-        if (!ok) return "--peer-device " + std::to_string(dev) + " cannot write to device " + std::to_string(pr.dev_a) + " (no peer access)";
-        cudaDeviceProp pa{}, pb{};
-        CK(cudaGetDeviceProperties(&pa, pr.dev_a));
-        CK(cudaGetDeviceProperties(&pb, dev));
-        if (pa.major != pb.major || pa.minor != pb.minor)
-            return "--peer-device: both cards must be the same architecture (sm_" + std::to_string(pa.major * 10 + pa.minor) + " and sm_" +
-                   std::to_string(pb.major * 10 + pb.minor) + ")";
+        pr.p2p = ok != 0;   // (Phase 5: without it, B's rows reach A through staged peer copies; decode without graphs)
+        pr.cc = device_cc(dev);
+        pr.hgemm = card_switch("STRATA_G4_HGEMM", pr.cc);   // (B's own card)
         if (sgemm) return "--peer-device does not take STRATA_G4_SGEMM";
         const size_t T = (size_t) tmax, N = (size_t) m->N, Kx = (size_t) m->Kx, FFE = (size_t) m->FFE;
         // A: the staging of a prompt chunk's expert rows, and the decode step's expert inputs
         bst = dalloc<float>(T * Kx * N);
         xq2 = dalloc<uint8_t>(K::native_q8_1_bytes(m->N, 1) * kGemmT);
+        if (!pr.p2p) {
+            parts_x = dalloc<float>((size_t) kGemmT * Kx * N);
+            use_graph = false;
+        }
         CK(cudaEventCreateWithFlags(&pr.ev_a, cudaEventDisableTiming));
         OnDev on(dev);
         pr.dev = dev;
         size_t fr0 = 0, tot = 0;
         CK(cudaMemGetInfo(&fr0, &tot));
-        const cudaError_t pe = cudaDeviceEnablePeerAccess(pr.dev_a, 0);
-        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) return std::string("peer access: ") + cudaGetErrorString(pe);
-        (void) cudaGetLastError();
+        if (pr.p2p) {
+            const cudaError_t pe = cudaDeviceEnablePeerAccess(pr.dev_a, 0);
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) return std::string("peer access: ") + cudaGetErrorString(pe);
+            (void) cudaGetLastError();
+        }
         CK(cudaStreamCreateWithFlags(&pr.st, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&pr.cs, cudaStreamNonBlocking));
         CB(cublasCreate(&pr.blas));
@@ -1760,7 +1792,8 @@ struct Engine {
         pr.egu = dalloc<float>(T * 2 * FFE);
         pr.ea16 = dalloc<__half>(T * FFE);
         pr.bed = dalloc<float>(T * Kx * N);
-        if (hgemm) pr.y16 = dalloc<__half>(T * std::max(N, 2 * FFE));
+        if (pr.hgemm) pr.y16 = dalloc<__half>(T * std::max(N, 2 * FFE));
+        if (!pr.p2p) pr.parts_b = dalloc<float>((size_t) kGemmT * Kx * N);
         std::string gerr;
         if (!pr.gemm.init(pr.st, (int64_t) (2 * FFE * N), gerr)) return gerr;
         CK(cudaDeviceSynchronize());
@@ -1775,11 +1808,18 @@ struct Engine {
         const int N = m->N, FFE = m->FFE, Kx = m->Kx, n_ent = T * Kx;
         CK(cudaStreamWaitEvent(pr.st, pr.ev_a, 0));
         const int64_t wq = (int64_t) (K::native_q8_1_bytes(N, 1) * (size_t) T / 4);   // (q8_1 rows: 36-byte blocks)
-        k_copy_words<<<grid1(wq), 256, 0, pr.st>>>(reinterpret_cast<const uint32_t*>(xq2), reinterpret_cast<uint32_t*>(pr.xq), wq);
-        k_copy_words<<<grid1(n_ent), 256, 0, pr.st>>>(reinterpret_cast<const uint32_t*>(ids), reinterpret_cast<uint32_t*>(pr.ids), n_ent);
+        if (pr.p2p) {
+            k_copy_words<<<grid1(wq), 256, 0, pr.st>>>(reinterpret_cast<const uint32_t*>(xq2), reinterpret_cast<uint32_t*>(pr.xq), wq);
+            k_copy_words<<<grid1(n_ent), 256, 0, pr.st>>>(reinterpret_cast<const uint32_t*>(ids), reinterpret_cast<uint32_t*>(pr.ids), n_ent);
+        } else {   // (no peer access: staged copies, outside a graph)
+            CK(cudaMemcpyPeerAsync(pr.xq, pr.dev, xq2, pr.dev_a, (size_t) wq * 4, pr.st));
+            CK(cudaMemcpyPeerAsync(pr.ids, pr.dev, ids, pr.dev_a, (size_t) n_ent * 4, pr.st));
+        }
         k_q4_ids<32><<<dim3((2 * FFE + 7) / 8, n_ent), 256, 0, pr.st>>>(pr.d_gu_p[(size_t) li], N, 2 * FFE, pr.ids, Kx, pr.xq, pr.gu);
         k_geglu_q8<<<grid1((int64_t) n_ent * (FFE / 32), 8), 256, 0, pr.st>>>(pr.gu, pr.gu + FFE, 2 * FFE, FFE, n_ent, pr.aq);
-        k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, pr.st>>>(pr.d_dn_p[(size_t) li], FFE, N, pr.ids, 1, pr.aq, parts);
+        k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, pr.st>>>(pr.d_dn_p[(size_t) li], FFE, N, pr.ids, 1, pr.aq,
+                                                                    pr.p2p ? parts : pr.parts_b);
+        if (!pr.p2p) CK(cudaMemcpyPeerAsync(parts_x, pr.dev_a, pr.parts_b, pr.dev, (size_t) n_ent * N * 4, pr.st));
         CK(cudaEventRecord(pr.ev_b, pr.st));
     }
     /// A prompt chunk, layer li, T rows: B's experts (after ev_a: h2 and the sort are ready; cnt / off on the host), each
@@ -1796,9 +1836,9 @@ struct Engine {
             if (c == 0 || !own[(size_t) e]) continue;
             float* rows = pr.bed + (size_t) off[e] * N;
             k_gather_f16<<<c, 256, 0, pr.st>>>(pr.h2, pr.src_tok + off[e], N, pr.ex16);
-            pg_on(pr.gemm, pr.blas, pr.st, pr.y16, 2, pr.gu_p[(size_t) li][(size_t) e], 2 * FFE, N, pr.ex16, pr.egu, c);
+            pg_on(pr.gemm, pr.blas, pr.st, pr.y16, pr.hgemm, 2, pr.gu_p[(size_t) li][(size_t) e], 2 * FFE, N, pr.ex16, pr.egu, c);
             k_geglu_f16<<<grid1((int64_t) c * FFE), 256, 0, pr.st>>>(pr.egu, pr.egu + FFE, 2 * FFE, FFE, c, pr.ea16);
-            pg_on(pr.gemm, pr.blas, pr.st, pr.y16, 2, pr.dn_p[(size_t) li][(size_t) e], N, FFE, pr.ea16, rows, c);
+            pg_on(pr.gemm, pr.blas, pr.st, pr.y16, pr.hgemm, 2, pr.dn_p[(size_t) li][(size_t) e], N, FFE, pr.ea16, rows, c);
             CK(cudaEventRecord(pr.ev_x[(size_t) e], pr.st));
             CK(cudaStreamWaitEvent(pr.cs, pr.ev_x[(size_t) e], 0));
             CK(cudaMemcpyPeerAsync(bst + (size_t) off[e] * N, pr.dev_a, rows, pr.dev, (size_t) c * N * 4, pr.cs));
@@ -1819,6 +1859,9 @@ struct Engine {
         const size_t NK = (size_t) std::max(m->hkv_s * m->hd_s, m->hkv_g * m->hd_g);
         size_t fr0 = 0, tot = 0;
         CK(cudaGetDevice(&dev));
+        cc = device_cc(dev);
+        hgemm = card_switch("STRATA_G4_HGEMM", cc);   // (Phase 5: per card)
+        sgemm = card_switch("STRATA_G4_SGEMM", cc);
         if (l1 < 0) l1 = m->n_layer;
         CK(cudaMemGetInfo(&fr0, &tot));
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -1993,15 +2036,15 @@ struct Engine {
     // STRATA_G4_HGEMM=1 (opt-in): a prompt's dense and expert products with FP16 sums (cuBLAS CUBLAS_COMPUTE_16F, twice
     // the FP32-sum rate on a P100), the arithmetic llama.cpp's cuBLAS path takes for quantized weights on cards with fast
     // FP16 (ggml-cuda.cu ggml_cuda_mul_mat_cublas); the attention keeps FP32 sums.  The result (FP16) is widened to FP32.
-    bool hgemm = std::getenv("STRATA_G4_HGEMM") && std::getenv("STRATA_G4_HGEMM")[0] == '1';
+    bool hgemm = false;   // (init: card_switch STRATA_G4_HGEMM for this engine's card)
     __half* y16 = nullptr;   // T x the widest product
     void pg(int type, const void* W, int n_out, int n_in, const __half* x, float* out, int T) {
-        pg_on(gemm, blas, st, y16, type, W, n_out, n_in, x, out, T);
+        pg_on(gemm, blas, st, y16, hgemm, type, W, n_out, n_in, x, out, T);
     }
     // (the same product on any card's stream, cuBLAS handle, Gemm and FP16 result rows: --peer-device runs it on card B)
-    void pg_on(strata::prefill::Gemm& g, cublasHandle_t bh, cudaStream_t s, __half* y16x, int type, const void* W, int n_out,
+    void pg_on(strata::prefill::Gemm& g, cublasHandle_t bh, cudaStream_t s, __half* y16x, bool hg, int type, const void* W, int n_out,
                int n_in, const __half* x, float* out, int T) {
-        if (!hgemm) {
+        if (!hg) {
             g.native(reinterpret_cast<const uint16_t*>(x), type, W, out, T, n_out, n_in);
             return;
         }
@@ -2016,7 +2059,7 @@ struct Engine {
     // STRATA_G4_SGEMM=1: the prompt's products in FP32 - the GGUF blocks dequantized to FP32 (in row slices of at most
     // kWf32 values), the activations as they are (FP32), cublasSgemm (Pascal's fast GEMM: cuBLAS takes slow Maxwell
     // kernels for FP16 operands there, see prefill/gemm.cu's STRATA_DENSE_F32 note)
-    bool sgemm = std::getenv("STRATA_G4_SGEMM") && std::getenv("STRATA_G4_SGEMM")[0] == '1';
+    bool sgemm = false;   // (init: card_switch STRATA_G4_SGEMM for this engine's card)
     static constexpr size_t kWf32 = (size_t) 8 << 20;
     float* wf32 = nullptr;
     void sgmm(int type, const void* W, int n_out, int n_in, const float* x, int ldx, float* out, int T) {
@@ -2396,7 +2439,10 @@ struct Engine {
             k_q4_ids<32><<<dim3((2 * FFE + 7) / 8, n_ent), 256, 0, st>>>(L.d_gu_p, N, 2 * FFE, ids, Kx, xe, gu);
             k_geglu_q8<<<grid1((int64_t) n_ent * (FFE / 32), 8), 256, 0, st>>>(gu, gu + FFE, 2 * FFE, FFE, n_ent, aq);
             k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, st>>>(L.d_dn_p, FFE, N, ids, 1, aq, parts);
-            if (peer) CK(cudaStreamWaitEvent(st, pr.ev_b, 0));   // B's rows are in parts
+            if (peer) {
+                CK(cudaStreamWaitEvent(st, pr.ev_b, 0));   // B's rows are in parts (or, no peer access, in parts_x)
+                if (!pr.p2p) k_merge_peer<<<n_ent, 256, 0, st>>>(parts, parts_x, ids, L.d_gu_p, N);
+            }
 #if defined(STRATA_G4_CPU_POOL)
             if (pool_on()) pool_layer(li, T);   // the CPU's entries, merged into parts
 #endif
@@ -2459,8 +2505,13 @@ struct Engine {
     /// --layer-split, on card A's stream after its layers: card B (after ev_hand) copies A's rows x / h, the positions and
     /// the rows tables into its own buffers, runs layers [B.l0, B.l1), and writes its last `heads` final rows into A's hfin;
     /// A's stream waits for that (ev_back).
-    void b_copy(const void* src, void* dst, int64_t words) {   // (on B's stream, B's device current)
-        k_copy_words<<<grid1(words), 256, 0, next->st>>>(static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), words);
+    void b_copy(const void* src, void* dst, int64_t words, bool to_b = true) {   // (on B's stream, B's device current)
+        if (p2p) {
+            k_copy_words<<<grid1(words), 256, 0, next->st>>>(static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), words);
+            return;
+        }
+        // (Phase 5, no peer access between the cards: a staged copy, stream-ordered on B's stream)
+        CK(cudaMemcpyPeerAsync(dst, to_b ? next->dev : dev, src, to_b ? dev : next->dev, (size_t) words * 4, next->st));
     }
     void b_copies(int T, bool rows) {   // B (after ev_hand): A's rows, positions and rows tables into B's buffers
         Engine& b = *next;
@@ -2505,7 +2556,7 @@ struct Engine {
             OnDev on(b.dev);
             b_copies(T, rows_mode);
             b_layers(T, p0, graph_mode);
-            if (heads > 0) b_copy(b.hfin + (size_t) (T - heads) * N, hfin + (size_t) (T - heads) * N, (int64_t) heads * N);
+            if (heads > 0) b_copy(b.hfin + (size_t) (T - heads) * N, hfin + (size_t) (T - heads) * N, (int64_t) heads * N, false);
             CK(cudaEventRecord(b.ev_back, b.st));
         }
         CK(cudaStreamWaitEvent(st, b.ev_back, 0));
@@ -2981,7 +3032,7 @@ struct Engine {
             CK(cudaEventRecord(b.ev_copied, b.st));
             b_layers(nb, 0, true);
             b.rows_mode = false;
-            b_copy(b.hfin, g.hb, (int64_t) nb * N);
+            b_copy(b.hfin, g.hb, (int64_t) nb * N, false);
             CK(cudaEventRecord(g.back, b.st));
         }
         grp_pending_copy = true;
@@ -3846,6 +3897,64 @@ void print_info(const Model& m, const std::string& path, int ctx, int chunk, int
 
 }  // namespace
 
+namespace {
+/// Phase 5: a card's speed, measured on synthetic work (no model weights needed): the time of a 1-row Q4_0 product over a
+/// 2816 x 8192 matrix (decode: memory-bound, as every decode product is) and of a 1024-row prompt GEMM of the same matrix
+/// (the engine's prompt route for that card).  ms per call, the best of a few.
+struct CardTime { double dec = 0, pp = 0; int cc = 0; std::string name; };
+CardTime calibrate(int dev) {
+    Engine::OnDev on(dev);
+    CardTime ct;
+    ct.cc = device_cc(dev);
+    cudaDeviceProp p{};
+    CK(cudaGetDeviceProperties(&p, dev));
+    ct.name = p.name;
+    const int n_in = 2816, n_out = 8192, T = 1024;
+    const size_t wb = (size_t) n_out * (n_in / 32) * 18;
+    uint8_t *W = nullptr, *xq = nullptr;
+    float *y = nullptr, *Y = nullptr;
+    __half* X = nullptr;
+    cudaStream_t s = nullptr;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    CK(cudaMalloc(&W, wb));
+    CK(cudaMemset(W, 0x11, wb));   // (scales 0x1111: small, finite)
+    const size_t qb = K::native_q8_1_bytes(n_in, 1);
+    CK(cudaMalloc(&xq, qb));
+    CK(cudaMemset(xq, 0x11, qb));
+    CK(cudaMalloc(&y, (size_t) n_out * 4));
+    CK(cudaMalloc(&X, (size_t) T * n_in * 2));
+    CK(cudaMemset(X, 0, (size_t) T * n_in * 2));
+    CK(cudaMalloc(&Y, (size_t) T * n_out * 4));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    auto best = [&](int reps, int inner, auto&& fn) {
+        double bm = 1e30;
+        for (int r = 0; r < reps; ++r) {
+            CK(cudaEventRecord(a, s));
+            for (int i = 0; i < inner; ++i) fn();
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            bm = std::min(bm, (double) ms / inner);
+        }
+        return bm;
+    };
+    ct.dec = best(4, 50, [&] { K::native_mmvq(2, W, xq, y, n_in, n_out, 1, s); });
+    {
+        strata::prefill::Gemm g;
+        std::string err;
+        if (g.init(s, (int64_t) n_out * n_in, err)) ct.pp = best(3, 4, [&] { g.native(reinterpret_cast<const uint16_t*>(X), 2, W, Y, T, n_out, n_in); });
+    }
+    CK(cudaStreamSynchronize(s));
+    cudaFree(W); cudaFree(xq); cudaFree(y); cudaFree(X); cudaFree(Y);
+    cudaEventDestroy(a); cudaEventDestroy(b);
+    cudaStreamDestroy(s);
+    return ct;
+}
+}  // namespace
+
 int strata::gemma4::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, tokens_file, dump_layers, dump_profile, dump_routing;
     int bench_rows = 0, vram_reserve_mib = 300;
@@ -3855,6 +3964,8 @@ int strata::gemma4::run(int argc, char** argv) {
     int peer_dev = -1;          // Phase 4, --peer-device B: a second card holds and computes the experts A does not
     double peer_split = -1.0;   // --peer-split fill (A first, B the rest) | F (B's share of the ranked experts, 0 < F < 1)
     int split_k = 0, split_dev = 1;   // Phase 4, --layer-split K [--split-device D]: layers [K, n_layer) on card D
+    int split_auto = 0;               // Phase 5: --layer-split auto (1, decode-balanced) / auto-prompt (2)
+    bool peer_auto = false;           // Phase 5: --peer-split auto
     bool pool_req = false;            // Phase 1c, --expert-pool on: the experts in RAM on the CPU pool (opt-in)
     int kv_res = 0;                   // Phase 3, --kv-resident N: the global layers' newest N cells in VRAM, the rest on the CPU
     int kv_park = 0;                  // Phase 3, --kv-park M: up to M idle conversations parked in RAM (with --kv-resident)
@@ -3897,7 +4008,13 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--expert-adapt-mib") adapt_mib = std::max(4, std::atoi(next().c_str()));      // bytes a round (96 MiB)
         else if (a == "--expert-adapt-every") adapt_every = std::max(1, std::atoi(next().c_str()));  // decode rows a round (64)
         else if (a == "--peer-device") peer_dev = std::atoi(next().c_str());
-        else if (a == "--layer-split") split_k = std::atoi(next().c_str());
+        else if (a == "--layer-split") {   // K, or auto (decode-balanced) / auto-prompt (prompt-balanced), measured at start
+            const std::string v = next();
+            if (v == "auto") split_auto = 1;
+            else if (v == "auto-prompt") split_auto = 2;
+            else split_k = std::atoi(v.c_str());
+            if (split_auto) split_k = 1;   // (placeholder until the cards are measured)
+        }
         else if (a == "--expert-pool") {
             const std::string v = next();
             if (v == "on" || v == "1") pool_req = true;
@@ -3911,9 +4028,10 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--split-device") split_dev = std::atoi(next().c_str());
         else if (a == "--peer-split") {
             const std::string v = next();
-            peer_split = v == "fill" ? -1.0 : std::atof(v.c_str());
-            if (v != "fill" && !(peer_split > 0.0 && peer_split < 1.0)) {
-                std::fprintf(stderr, "strata-gemma4: --peer-split takes fill or a share between 0 and 1, not %s\n", v.c_str());
+            peer_auto = v == "auto";
+            peer_split = v == "fill" || peer_auto ? -1.0 : std::atof(v.c_str());
+            if (v != "fill" && !peer_auto && !(peer_split > 0.0 && peer_split < 1.0)) {
+                std::fprintf(stderr, "strata-gemma4: --peer-split takes fill, auto or a share between 0 and 1, not %s\n", v.c_str());
                 return 2;
             }
         }
@@ -3980,7 +4098,7 @@ int strata::gemma4::run(int argc, char** argv) {
         // (the experts are placed after the buffers: the chunk is the largest that still lets every expert into VRAM; when
         // none does, 1024 - a chunk streams the experts it misses from RAM - or 512 on a card with little room)
         // (--peer-device: the experts can live on card B, so A's chunk is sized without them)
-        const double ex = peer_dev >= 0 ? 0.0 : split_k > 0 ? (double) m.exp_bytes * split_k / m.n_layer : (double) m.exp_bytes,
+        const double ex = peer_dev >= 0 ? 0.0 : split_k > 0 ? (double) m.exp_bytes * (split_auto ? m.n_layer / 2 : split_k) / m.n_layer : (double) m.exp_bytes,
                      res = (double) vram_reserve_mib * 1048576.0;
         chunk = 0;
         for (int c : {2048, 1024, 512})
@@ -3996,6 +4114,24 @@ int strata::gemma4::run(int argc, char** argv) {
     if (split_k != 0 && (split_k < 1 || split_k >= m.n_layer || peer_dev >= 0 || !dump_layers.empty())) {
         std::fprintf(stderr, "strata-gemma4: --layer-split takes 1 .. %d and not with --peer-device / --dump-layers\n", m.n_layer - 1);
         return 2;
+    }
+    if ((split_auto && split_k > 0) || peer_auto) {   // Phase 5: the two cards measured, K / B's share from their times
+        int dev_a = 0;
+        CK(cudaGetDevice(&dev_a));
+        const int dev_b = peer_auto ? peer_dev : split_dev;
+        int nd = 0;
+        CK(cudaGetDeviceCount(&nd));
+        if (dev_b < 0 || dev_b >= nd || dev_b == dev_a) { std::fprintf(stderr, "strata-gemma4: the second card %d is not another CUDA device\n", dev_b); return 2; }
+        const CardTime ta = calibrate(dev_a), tb = calibrate(dev_b);
+        const int n = m.n_layer;
+        const int kd = std::max(2, std::min(n - 2, (int) std::lround(n * tb.dec / (ta.dec + tb.dec)) - 1));   // (A also runs the head: one layer less)
+        const int kp = std::max(2, std::min(n - 2, (int) std::lround(n * tb.pp / (ta.pp + tb.pp))));
+        const double f = std::max(0.05, std::min(0.95, 1.2 * ta.dec / (ta.dec + tb.dec)));   // (two P100s: 0.6, as measured)
+        std::fprintf(stderr, "strata-gemma4: cards measured: A %s (sm_%d) decode %.3f ms, prompt %.2f ms; B %s (sm_%d) decode %.3f ms, prompt %.2f ms "
+                     "-> decode-balanced split %d, prompt-balanced split %d, peer share %.2f\n", ta.name.c_str(), ta.cc, ta.dec, ta.pp,
+                     tb.name.c_str(), tb.cc, tb.dec, tb.pp, kd, kp, f);
+        if (split_auto) split_k = split_auto == 2 ? kp : kd;
+        if (peer_auto) peer_split = f;
     }
     if (split_k > 0) E.l1 = split_k;
     if (kv_res > 0) {
@@ -4046,11 +4182,14 @@ int strata::gemma4::run(int argc, char** argv) {
         int ok = 0;
         if (split_dev < 0 || split_dev >= n || split_dev == dev_a) { std::fprintf(stderr, "strata-gemma4: --split-device %d: not another CUDA device\n", split_dev); return 2; }
         CK(cudaDeviceCanAccessPeer(&ok, split_dev, dev_a));
-        if (!ok) { std::fprintf(stderr, "strata-gemma4: --split-device %d cannot reach device %d (no peer access)\n", split_dev, dev_a); return 1; }
+        E.p2p = ok != 0;   // (Phase 5: without peer access the hand-offs are staged copies; decode without graphs)
+        if (!E.p2p) E.use_graph = false;
         Engine::OnDev on(split_dev);
-        const cudaError_t pe = cudaDeviceEnablePeerAccess(dev_a, 0);
-        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) { std::fprintf(stderr, "strata-gemma4: peer access: %s\n", cudaGetErrorString(pe)); return 1; }
-        (void) cudaGetLastError();
+        if (E.p2p) {
+            const cudaError_t pe = cudaDeviceEnablePeerAccess(dev_a, 0);
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) { std::fprintf(stderr, "strata-gemma4: peer access: %s\n", cudaGetErrorString(pe)); return 1; }
+            (void) cudaGetLastError();
+        }
         const std::string err = map_model(model, m1, true);
         if (!err.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", err.c_str()); return 1; }
         E1.kvq = kvq;
