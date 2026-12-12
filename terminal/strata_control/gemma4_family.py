@@ -27,9 +27,9 @@ DEFAULT_THINKING = "off"
 DEFAULT_CONTEXT = 32768
 DEFAULT_KV = "fp16"
 CONTEXTS = (8192, 32768, 65536, 131072, 262144)
-KV_CHOICES = ("fp32", "fp16", "fp8", "fp4")           # strata-q36's --kv words, which the Gemma 4 engine shares
-#: bytes per stored K or V element: fp32, fp16, int8 with a scale per 32 (q8_0: 34 / 32), rotated q4_0 (18 / 32)
-KV_BYTES = {"fp32": 4.0, "fp16": 2.0, "fp8": 34 / 32, "fp4": 18 / 32}
+KV_CHOICES = ("fp16", "fp8")           # the --kv words strata-gemma4 takes (fp16 default; fp8 = its int8 cache); it refuses fp32 and fp4 at start
+#: bytes per stored K or V element: fp16, and the engine's int8 with one float scale per 32 values (36 / 32)
+KV_BYTES = {"fp16": 2.0, "fp8": 36 / 32}
 #: the model's shape (the GGUF header, read 2026-12-11)
 SHAPE = {"layers": 30, "global_layers": 5, "sliding_layers": 25, "kv_heads_global": 2, "kv_heads_sliding": 8, "head_dim_global": 512,
          "head_dim_sliding": 256, "window": 1024, "vocab": 262144, "hidden": 2816, "experts": 128, "experts_used": 8, "context_max": 262144}

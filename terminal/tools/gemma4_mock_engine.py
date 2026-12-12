@@ -78,9 +78,9 @@ def main(argv=None) -> int:
     ctx = int(opts.get("--max-context", opts.get("--ctx", 32768)))
     chunk = int(opts.get("--chunk", 512) or 512) or 512
     delay = float(opts.get("--delay", 0))
-    kv = str(opts.get("--kv", "fp32"))
-    if kv not in ("fp32", "f32", "fp16", "f16", "half", "fp8", "int8", "q8", "q8_0", "fp4", "q4", "q4_0"):
-        sys.stderr.write(f"strata-gemma4 (mock): --kv takes fp32, fp16, fp8 or fp4 (not {kv})\n")
+    kv = str(opts.get("--kv", "fp16"))
+    if kv not in ("fp16", "f16", "half", "fp8", "int8", "q8", "q8_0"):
+        sys.stderr.write(f"strata-gemma4 (mock): --kv takes fp16 or fp8 (not {kv})\n")
         return 2
     batch = int(opts.get("--batch", opts.get("--slots", 0)) or 0)
     script_file = opts.get("--script") or os.environ.get("GEMMA4_MOCK_SCRIPT")      # (the environment: a start whose arguments a launcher wrote)

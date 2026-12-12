@@ -129,6 +129,20 @@ class Memory(unittest.TestCase):
         self.assertEqual(F.run_config("/m/g.gguf", "/d")["exe"], "component:strata-gemma4")
         with self.assertRaises(ValueError):
             F.run_config("/m/g.gguf", "/d", kv="int8")
+        for word in ("fp32", "fp4"):                 # strata-gemma4 refuses these at start: serve never offers them
+            with self.assertRaises(ValueError):
+                F.run_config("/m/g.gguf", "/d", kv=word)
+
+    def test_one_card_only(self):
+        # 2026-12-11: a launch that saw two cards wrote a layer split, and serve then exposed both cards to the one-card engine,
+        # which loaded on the first (a card holding another program). A Gemma 4 config never gets a layer split.
+        for gpus in ([2, 3], {"gpu": [2, 3]}):
+            cfg = F.run_config("/m/g.gguf", "/d")
+            R.apply_cards(cfg, gpus)
+            self.assertNotIn("layer_split", cfg)
+        cfg = F.run_config("/m/g.gguf", "/d")
+        R.apply_cards(cfg, [3])
+        self.assertEqual(cfg["gpu"], 3)
         with self.assertRaises(ValueError):
             F.run_config("/m/g.gguf", "/d", context=10 ** 7)
 

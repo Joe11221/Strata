@@ -10242,6 +10242,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         igpu_line = igpu_split_warning(cfg)
         if igpu_line:
             print(igpu_line, flush=True)
+        if gemma4_kind.is_gemma4(cfg) and len(gpu_list(cfg)) > 1:   # one card only: a card list would also set CUDA_VISIBLE_DEVICES to cards the engine never asked for
+            raise SystemExit(f"[strata] the {gemma4_kind.TITLE} engine runs on one GPU; set \"gpu\" to one card "
+                             f"(this config names {gpu_list(cfg)})")
         if not groups and layer_split_of(cfg):
             try:
                 split = layer_split_value(cfg)          # #644: before the (minutes-long) start

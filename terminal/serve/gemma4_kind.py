@@ -7,7 +7,7 @@ the chat template, the thought channel and the tool-call spelling (serve/gemma4_
     GEN <max_new> [temperature= top_p= top_k= min_p= penalty_last_n= penalty_repeat= penalty_freq= penalty_present= seed=] <id,id,...>
     PP <done> <total> <ms> <tok/s>   T <id>   DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|...> ...   STOP
     and with --batch N the BGEN / BT / BDONE / BSTOP lines.
-Its flags are strata-q36's: --model, --max-context, --kv fp32|fp16|fp8|fp4, --batch N (serve's "parallel"), --chunk; an option it does not have
+Its flags are strata-q36's: --model, --max-context, --kv fp16|fp8, --batch N (serve's "parallel"), --chunk; an option it does not have
 is said and skipped in serve mode.  None of the Flash-Next flags serve adds to a Qwen start (drafters, card-fit rules, the expert profile, the
 saved tuning) are added for it: every step that would is skipped by one test, `is_gemma4(cfg)`, so a config of any other engine takes exactly the
 path it took before.
