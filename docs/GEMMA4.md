@@ -8,7 +8,7 @@ as a second card. Every number below says what it was measured on.
 
 > **On this page:** [What you need](#what-you-need) · [One card](#one-card) · [Two cards](#two-cards) ·
 > [Options](#options) · [What is opt-in and why](#what-is-opt-in-and-why) · [Measured numbers](#measured-numbers) ·
-> [Limits](#limits) · [How it works](#how-it-works)
+> [Limits](#limits) · [Docker](#docker) · [How it works](#how-it-works)
 
 ## What you need
 
@@ -201,7 +201,59 @@ A needle in 55K, 65K, 112K and 131K-token prompts was found at 25%, 50% and 75% 
 
 ## Docker
 
-DOCKER_SECTION
+The source image (`tools/docker/Dockerfile.src`) carries the Gemma engine when it is built with `BUILD_GEMMA4=1` (off by
+default; the image is then unchanged). It puts `strata-gemma4`, its CUDA libraries and the expert profile in
+`/opt/strata/gemma4`:
+
+```sh
+docker build -t local/strata:gemma4-dev -f tools/docker/Dockerfile.src \
+  --build-arg STRATA_COMMIT=$(git rev-parse HEAD) \
+  --build-arg CUDA_IMAGE=nvidia/cuda:12.9.1-devel-ubuntu24.04 \
+  --build-arg CUDA_ARCHITECTURES="60;70;75;86" \
+  --build-arg BUILD_GEMMA4=1 --build-arg BUILD_VISION=0 --build-arg BUILD_JOBS=8 .
+```
+
+P100 and V100 cards need CUDA 12. `BUILD_JOBS` limits the build's threads (empty: all).
+
+Start it with the model folder read-only and the engine's path:
+
+```yaml
+services:
+  gemma4-strata:
+    image: local/strata:gemma4-dev
+    restart: "no"
+    ports: ["127.0.0.1:8089:8080"]
+    environment:
+      MODEL_PATH: /models/gemma-4-26B_q4_0-it.gguf
+      CONTEXT: "32768"
+      PARALLEL: "1"
+      KV: fp16
+      VISION: "off"
+      API_KEY_FILE: /run/gemma4-strata/api-key     # a key of its own: openssl rand -hex 24 > api-key; chmod 600 api-key
+      STRATA_GEMMA4_ENGINE: /opt/strata/gemma4/strata-gemma4
+      PRESET: gemma4
+    volumes:
+      - /path/to/models:/models:ro
+      - ./data:/data
+      - ./api-key:/run/gemma4-strata/api-key:ro
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, device_ids: ["GPU-<uuid>"], capabilities: [gpu]}]
+    ulimits: {memlock: -1}
+    shm_size: 2gb
+    healthcheck:
+      test: ["CMD", "/opt/strata/terminal/python/bin/python3", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      start_period: 15m
+```
+
+The image always serves with an API key: clients send `Authorization: Bearer <key>`. Give the service a key of its own
+rather than another service's. The start log shows the key's first 10 characters.
+
+**Checked** on paulos (one P100, by UUID; image built from `gemma4-family` f6ffae6ef): it became healthy, with
+all 3,840 experts in VRAM at 1 x 32K fp16, `/health` ok, a plain answer ("Paris") and one tool call
+(`get_weather {"city":"Paris"}`, finish `tool_calls`). Two cards in the image were not tested.
 
 ## How it works
 
