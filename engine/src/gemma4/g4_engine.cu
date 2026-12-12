@@ -53,6 +53,9 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -814,6 +817,8 @@ struct Layer {
     const uint8_t* const* d_gu_p = nullptr;                // the same tables on the device
     const uint8_t* const* d_dn_p = nullptr;
     std::vector<uint8_t> resident;                         // per expert: 1 in VRAM
+    std::vector<const uint8_t*> home;                      // --expert-adapt: every expert's pinned-RAM copy (device-readable)
+    std::vector<uint8_t*> slot;                            // ... and its VRAM slot, or null
     const uint8_t* d_res = nullptr;                        // the same on the device (hit counting)
 };
 
@@ -1536,6 +1541,8 @@ struct Engine {
             CB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, E, T, N, &one, L.router, N, rin, N, &zero, lr, E));
         }
         k_topk<<<(T + 7) / 8, 256, 0, st>>>(lr, E, Kx, L.dscale, ids, wts, T);
+        if (ad.d_cnt && T <= kGemmT)
+            k_route_hist<<<std::min<int>(64, grid1((int64_t) T * Kx)), 256, 0, st>>>(ids, T * Kx, ad.d_cnt + (size_t) li * E);
         if (d_hist) k_route_hist<<<std::min<int>(64, grid1((int64_t) T * Kx)), 256, 0, st>>>(ids, T * Kx, d_hist + ((size_t) (T > kGemmT ? m->n_layer : 0) + li) * E);
         if (d_rlog && T <= kGemmT) k_route_log<<<grid1((int64_t) T * Kx), 256, 0, st>>>(ids, Kx, T, m->n_layer, li, d_rlog);
         tmark(kStRouter);
@@ -1648,6 +1655,108 @@ struct Engine {
     // device (graph-safe); and each decode row's picks, logged for offline hit-rate curves.  Off unless asked.
     unsigned long long* d_hist = nullptr;   // [2][n_layer][n_expert]
     unsigned long long* d_hits = nullptr;   // expert offload: decode hits, decode picks (null: every expert in VRAM)
+    // ---- Phase 1b, --expert-adapt: the VRAM slots follow the conversation.  Decode picks are counted per (layer, expert) on
+    // the device; every `every` decode rows the counts join decayed scores, and the missing experts that score more than
+    // `gain` times the weakest residents take their slots, up to `budget` bytes a round: the evicted ones' tables point back
+    // to their pinned homes (compute stream), then a copy stream fills the freed slots, and the tables point the newcomers at
+    // them once the copies are done (polled, never waited for).  Every expert's bytes are the same wherever they are read
+    // from, so the output is the fixed placement's, bit for bit.
+    struct Adapt {
+        int every = 64;
+        double decay = 0.7, gain = 1.5;
+        size_t budget = (size_t) 96 << 20;
+        unsigned long long* d_cnt = nullptr;   // [n_layer][E]
+        std::vector<unsigned long long> h_cnt;
+        std::vector<double> score;
+        long long rows = 0, rounds = 0, swaps = 0, swap_bytes = 0;
+        cudaStream_t cs = nullptr;
+        cudaEvent_t ev_a = nullptr, ev_b = nullptr;
+        bool pending = false;
+        std::vector<std::pair<int, uint8_t*>> admit;   // (layer * E + expert, its new slot)
+        const uint8_t** stage = nullptr;               // pinned: the table values the async copies read
+        uint8_t* stage_res = nullptr;
+    } ad;
+    bool adapt_on() const { return ad.d_cnt != nullptr; }
+    void adapt_init() {
+        const int L = m->n_layer, E = m->E;
+        ad.d_cnt = dalloc<unsigned long long>((size_t) L * E);
+        ad.h_cnt.assign((size_t) L * E, 0);
+        ad.score.assign((size_t) L * E, 0.0);
+        CK(cudaStreamCreateWithFlags(&ad.cs, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ad.ev_a, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ad.ev_b, cudaEventDisableTiming));
+        CK(cudaMallocHost(&ad.stage, (size_t) 2 * 4 * L * E * sizeof(void*)));
+        CK(cudaMallocHost(&ad.stage_res, (size_t) 2 * L * E));
+    }
+    /// One table entry (gate/up, down, resident flag) of expert (l, e) to the device, on the compute stream; `k` picks the staging cell.
+    void adapt_point(int l, int e, const uint8_t* p, uint8_t res, size_t k) {
+        Layer& y = const_cast<Layer&>(m->layers[(size_t) l]);
+        y.gu_p[(size_t) e] = p;
+        y.dn_p[(size_t) e] = p + y.gu_bytes;
+        y.resident[(size_t) e] = res;
+        ad.stage[2 * k] = p;
+        ad.stage[2 * k + 1] = p + y.gu_bytes;
+        ad.stage_res[k] = res;
+        CK(cudaMemcpyAsync(const_cast<const uint8_t**>(y.d_gu_p) + e, &ad.stage[2 * k], sizeof(void*), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(const_cast<const uint8_t**>(y.d_dn_p) + e, &ad.stage[2 * k + 1], sizeof(void*), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(const_cast<uint8_t*>(y.d_res) + e, &ad.stage_res[k], 1, cudaMemcpyHostToDevice, st));
+    }
+    void adapt_finish() {   // the copies are done: the newcomers' tables at their slots
+        const int E = m->E;
+        size_t k = (size_t) m->n_layer * E;   // (the staging cells' second half)
+        for (const auto& [i, slot] : ad.admit) {
+            Layer& y = const_cast<Layer&>(m->layers[(size_t) (i / E)]);
+            y.slot[(size_t) (i % E)] = slot;
+            adapt_point(i / E, i % E, slot, 1, k++);
+        }
+        ad.swaps += (long long) ad.admit.size();
+        ad.admit.clear();
+        ad.pending = false;
+    }
+    /// After a decode step / window of `rows` rows.
+    void adapt_tick(int rows) {
+        if (!adapt_on()) return;
+        ad.rows += rows;
+        if (ad.pending && cudaEventQuery(ad.ev_b) == cudaSuccess) adapt_finish();
+        if (ad.pending || ad.rows < ad.every) return;
+        ad.rows = 0;
+        ++ad.rounds;
+        const int L = m->n_layer, E = m->E;
+        CK(cudaMemcpyAsync(ad.h_cnt.data(), ad.d_cnt, (size_t) L * E * 8, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemsetAsync(ad.d_cnt, 0, (size_t) L * E * 8, st));
+        CK(cudaStreamSynchronize(st));
+        for (size_t i = 0; i < ad.score.size(); ++i) ad.score[i] = ad.score[i] * ad.decay + (double) ad.h_cnt[i];
+        std::vector<int> miss, res;
+        for (int i = 0; i < L * E; ++i) {
+            const Layer& y = m->layers[(size_t) (i / E)];
+            if (y.slot[(size_t) (i % E)]) res.push_back(i);
+            else if (ad.score[(size_t) i] > 0) miss.push_back(i);
+        }
+        std::sort(miss.begin(), miss.end(), [&](int a, int b) { return ad.score[(size_t) a] > ad.score[(size_t) b]; });
+        std::sort(res.begin(), res.end(), [&](int a, int b) { return ad.score[(size_t) a] < ad.score[(size_t) b]; });
+        const size_t one = m->layers[0].gu_bytes + m->layers[0].dn_bytes;
+        size_t bytes = 0, k = 0;
+        for (size_t j = 0; j < miss.size() && j < res.size() && bytes + one <= ad.budget; ++j) {
+            const int in = miss[j], out = res[j];
+            if (ad.score[(size_t) in] <= ad.gain * ad.score[(size_t) out] + 1e-9) break;
+            Layer& yo = const_cast<Layer&>(m->layers[(size_t) (out / E)]);
+            uint8_t* slot = yo.slot[(size_t) (out % E)];
+            yo.slot[(size_t) (out % E)] = nullptr;
+            adapt_point(out / E, out % E, yo.home[(size_t) (out % E)], 0, k++);   // the evicted one read from its home
+            ad.admit.push_back({in, slot});
+            bytes += one;
+        }
+        if (ad.admit.empty()) return;
+        CK(cudaEventRecord(ad.ev_a, st));
+        CK(cudaStreamWaitEvent(ad.cs, ad.ev_a, 0));   // (no reader of the freed slots is left on the compute stream)
+        for (const auto& [i, slot] : ad.admit) {
+            const Layer& y = m->layers[(size_t) (i / E)];
+            CK(cudaMemcpyAsync(slot, y.home[(size_t) (i % E)], one, cudaMemcpyDefault, ad.cs));   // (pinned RAM -> VRAM)
+        }
+        CK(cudaEventRecord(ad.ev_b, ad.cs));
+        ad.pending = true;
+        ad.swap_bytes += (long long) bytes;
+    }
     unsigned long long hits_seen[2] = {0, 0};
     /// The decode hit rate since the last call (and in all): "" when every expert is in VRAM.
     std::string hit_line() {
@@ -1765,6 +1874,7 @@ struct Engine {
             graph_run(sess[(size_t) cur].g1, [&] { forward(1, pos, 1, use_graph); });
             rlog_flush(1);
             pos += 1;
+            adapt_tick(1);
             on_chunk(1);
             return 1;
         }
@@ -1867,6 +1977,7 @@ struct Engine {
         graph_run(it->second, [&] { forward(nb, 0, nb, true); });
         rows_mode = false;
         rlog_flush(nb);
+        adapt_tick(nb);
         CK(cudaMemcpyAsync(hpin + 48, pick, (size_t) nb * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         for (int r = 0; r < nb; ++r) {
@@ -2306,7 +2417,7 @@ double gib(uint64_t b) { return (double) b / (double) (1ull << 30); }
 /// (of n_layer x E) take VRAM slots, chosen in `rank` order (an STRP profile's pairs, else round robin over the layers); the
 /// rest are copied to mapped pinned RAM, which the same kernels read through the same pointer tables, so the arithmetic -
 /// and every logit - is the all-in-VRAM run's.  "" or the error.
-std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, int>>& rank) {
+std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, int>>& rank, bool homes = false) {
     const int L = m.n_layer, E = m.E;
     const size_t one = m.layers[0].gu_bytes + m.layers[0].dn_bytes;
     n_res = std::max(0, std::min(n_res, L * E));
@@ -2314,6 +2425,8 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
         y.resident.assign((size_t) E, 0);
         y.gu_p.assign((size_t) E, nullptr);
         y.dn_p.assign((size_t) E, nullptr);
+        y.home.assign((size_t) E, nullptr);
+        y.slot.assign((size_t) E, nullptr);
     }
     for (int i = 0; i < n_res; ++i) m.layers[(size_t) rank[(size_t) i].first].resident[(size_t) rank[(size_t) i].second] = 1;
     uint8_t* vram = nullptr;
@@ -2323,10 +2436,12 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
         return "no VRAM for " + std::to_string(n_res) + " expert slots";
     }
     const int n_miss = L * E - n_res;
-    if (n_miss > 0) {
-        if (cudaHostAlloc(&ram, (size_t) n_miss * one, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    // (--expert-adapt: every expert has a home in pinned RAM - an eviction then only points the tables back to it)
+    const int n_ram = homes ? L * E : n_miss;
+    if (n_ram > 0) {
+        if (cudaHostAlloc(&ram, (size_t) n_ram * one, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
-            return "no pinned RAM for " + std::to_string(n_miss) + " experts";
+            return "no pinned RAM for " + std::to_string(n_ram) + " experts";
         }
     }
     size_t iv = 0, ir = 0;
@@ -2335,12 +2450,24 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
         for (int e = 0; e < E; ++e) {
             const uint8_t* sg = y.src_gu + (size_t) e * y.gu_bytes;
             const uint8_t* sd = y.src_dn + (size_t) e * y.dn_bytes;
+            if (homes) {
+                uint8_t* h = ram + ir++ * one;
+                std::memcpy(h, sg, y.gu_bytes);
+                std::memcpy(h + y.gu_bytes, sd, y.dn_bytes);
+                void* dp = nullptr;
+                CK(cudaHostGetDevicePointer(&dp, h, 0));
+                y.home[(size_t) e] = static_cast<const uint8_t*>(dp);
+            }
             if (y.resident[(size_t) e]) {
                 uint8_t* d = vram + iv++ * one;
                 CK(cudaMemcpy(d, sg, y.gu_bytes, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(d + y.gu_bytes, sd, y.dn_bytes, cudaMemcpyHostToDevice));
                 y.gu_p[(size_t) e] = d;
                 y.dn_p[(size_t) e] = d + y.gu_bytes;
+                y.slot[(size_t) e] = d;
+            } else if (homes) {
+                y.gu_p[(size_t) e] = y.home[(size_t) e];
+                y.dn_p[(size_t) e] = y.home[(size_t) e] + y.gu_bytes;
             } else {
                 uint8_t* h = ram + ir++ * one;
                 std::memcpy(h, sg, y.gu_bytes);
@@ -2366,7 +2493,7 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
     }
     m.exp_resident = n_res;
     m.exp_vram = (uint64_t) n_res * one;
-    m.exp_ram = (uint64_t) n_miss * one;
+    m.exp_ram = (uint64_t) n_ram * one;
     return {};
 }
 
@@ -2437,7 +2564,8 @@ int strata::gemma4::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, tokens_file, dump_layers, dump_profile, dump_routing;
     int bench_rows = 0, vram_reserve_mib = 300;
     bool stop_eos = false;
-    std::string expert_cache = "auto", expert_profile;
+    std::string expert_cache = "auto", expert_profile, token_times;
+    int adapt = 0, adapt_mib = 96, adapt_every = 64;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
@@ -2465,6 +2593,9 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--stop-eos") stop_eos = true;
         else if (a == "--expert-cache") expert_cache = next();          // auto (default), N% of the experts, or N GiB of slots
         else if (a == "--expert-profile") expert_profile = next();      // STRP v1: the experts' VRAM order
+        else if (a == "--expert-adapt") { const std::string v = next(); adapt = v == "on" || v == "1"; }   // Phase 1b (off)
+        else if (a == "--expert-adapt-mib") adapt_mib = std::max(4, std::atoi(next().c_str()));      // bytes a round (96 MiB)
+        else if (a == "--expert-adapt-every") adapt_every = std::max(1, std::atoi(next().c_str()));  // decode rows a round (64)
         else if (a == "--vram-reserve-mib") vram_reserve_mib = std::max(0, std::atoi(next().c_str()));   // left free (300)   // --tokens-file: an answer ends at an end-of-generation id
         else if (a == "--bench-rows") bench_rows = std::atoi(next().c_str());   // Phase 0: decode windows of 1 .. N sessions
         else if (a == "--dump-layers") dump_layers = next();   // x after every layer, [pos][layer][n_embd] f32 (eager)
@@ -2549,6 +2680,24 @@ int strata::gemma4::run(int argc, char** argv) {
     {
         // Phase 1a: the experts - every one in VRAM when they fit beside the buffers and K / V (leaving --vram-reserve-mib),
         // else as many as fit, in --expert-profile order, the rest in pinned RAM; --expert-cache N% / GiB asks for fewer
+        // the VRAM order: --expert-profile, else STRATA_GEMMA4_EXPERT_PROFILE, else the default profile beside the engine
+        // (gemma4-26b-a4b-expert-profile.strp, terminal/data's copy), else round robin (decision 28)
+        std::string profile_src = expert_profile.empty() ? "" : "--expert-profile";
+        if (expert_profile.empty()) {
+            if (const char* v = std::getenv("STRATA_GEMMA4_EXPERT_PROFILE")) { expert_profile = v; profile_src = "STRATA_GEMMA4_EXPERT_PROFILE"; }
+        }
+#if !defined(_WIN32)
+        if (expert_profile.empty()) {
+            char buf[4096];
+            const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+            if (n > 0) {
+                std::string dir(buf, (size_t) n);
+                dir = dir.substr(0, dir.find_last_of('/') + 1);
+                const std::string f = dir + "gemma4-26b-a4b-expert-profile.strp";
+                if (std::FILE* t = std::fopen(f.c_str(), "rb")) { std::fclose(t); expert_profile = f; profile_src = "default"; }
+            }
+        }
+#endif
         std::vector<std::pair<int, int>> rank;
         const std::string re = expert_rank(m, expert_profile, rank);
         if (!re.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", re.c_str()); return 2; }
@@ -2564,15 +2713,23 @@ int strata::gemma4::run(int argc, char** argv) {
             n_res = std::min(n_res, std::max(0, want));
         }
         const auto p0 = Clock::now();
-        const std::string pe = place_experts(m, n_res, rank);
+        const bool adapting = adapt && n_res < pairs;
+        const std::string pe = place_experts(m, n_res, rank, adapting);
         if (!pe.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", pe.c_str()); return 1; }
         if (m.exp_resident < pairs) {
             E.d_hits = dalloc<unsigned long long>(2);
         }
+        if (adapting) {
+            E.ad.budget = (size_t) adapt_mib << 20;
+            E.ad.every = adapt_every;
+            E.adapt_init();
+            std::fprintf(stderr, "strata-gemma4: --expert-adapt: every %d decode rows, decay %.2f, gain %.1f, up to %d MiB a round "
+                         "(every expert's home in pinned RAM)\n", E.ad.every, E.ad.decay, E.ad.gain, adapt_mib);
+        }
         CK(cudaMemGetInfo(&fr, &tot));
         std::fprintf(stderr, "strata-gemma4: experts: %d of %d in VRAM (%.2f GiB), %d in pinned RAM (%.2f GiB), %s order, placed in "
                      "%.1f s; %.2f GiB free of %.2f\n", m.exp_resident, pairs, gib(m.exp_vram), pairs - m.exp_resident,
-                     gib(m.exp_ram), expert_profile.empty() ? "round robin" : expert_profile.c_str(), ms_since(p0) / 1000.0,
+                     gib(m.exp_ram), expert_profile.empty() ? "round robin" : (profile_src + " " + expert_profile).c_str(), ms_since(p0) / 1000.0,
                      gib(fr), gib(tot));
     }
     E.reset();
@@ -2589,6 +2746,9 @@ int strata::gemma4::run(int argc, char** argv) {
         std::string prof;
         ~AtExit() {
             if (!prof.empty()) E.write_profile(prof);
+            if (E.adapt_on())
+                std::fprintf(stderr, "strata-gemma4: --expert-adapt: %lld rounds, %lld experts swapped in (%.2f GiB copied); %s\n", E.ad.rounds,
+                             E.ad.swaps, gib((uint64_t) E.ad.swap_bytes), E.hit_line().c_str());
             if (E.rlog) {
                 std::fclose(E.rlog);
                 std::fprintf(stderr, "strata-gemma4: routing log: %lld decode rows\n", E.rlog_rows);
@@ -2679,6 +2839,9 @@ int strata::gemma4::run(int argc, char** argv) {
         if (!tf) { std::fprintf(stderr, "strata-gemma4: cannot open %s\n", tokens_file.c_str()); return 2; }
         std::string line;
         int idx = 0;
+        // STRATA_G4_TOKEN_TIMES=F: each decode step's wall time (ms, from one pick to the next), one per line
+        std::FILE* tt = std::getenv("STRATA_G4_TOKEN_TIMES") ? std::fopen(std::getenv("STRATA_G4_TOKEN_TIMES"), "w") : nullptr;
+        Clock::time_point t_last = Clock::now();
         for (int ch = std::fgetc(tf);; ch = std::fgetc(tf)) {
             if (ch != '\n' && ch != EOF) { line += (char) ch; continue; }
             const std::vector<int32_t> pr = parse_ids(line.c_str());
@@ -2692,6 +2855,7 @@ int strata::gemma4::run(int argc, char** argv) {
                 std::vector<int32_t> g;
                 const auto b1 = Clock::now();
                 for (int i = 0; i < n_gen; ++i) {
+                    if (tt) { const double now = ms_since(t_last); if (i > 0) std::fprintf(tt, "%.3f\n", now); t_last = Clock::now(); }
                     const int a = E.greedy();
                     g.push_back(a);
                     if (i + 1 == n_gen || (int64_t) pr.size() + i + 1 >= ctx || (stop_eos && is_eos(a))) break;
@@ -2710,6 +2874,7 @@ int strata::gemma4::run(int argc, char** argv) {
             if (ch == EOF) break;
         }
         std::fclose(tf);
+        if (tt) std::fclose(tt);
         return 0;
     }
     auto ids_arg = [](const std::string& v) -> std::string {   // "@path": the ids from a file (a 32K prompt is too long
