@@ -2219,7 +2219,7 @@ void print_info(const Model& m, const std::string& path, int ctx, int chunk, int
 
 int strata::gemma4::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, tokens_file, dump_layers;
-    int ctx = 32768, chunk = 512, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
+    int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2235,7 +2235,7 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--serve") serve_mode = true;
         else if (a == "--info") info = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
-        else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 512 : std::atoi(v.c_str()); }
+        else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") tokens = next();
         else if (a == "--n") n_gen = std::atoi(next().c_str());
         else if (a == "--force") force = next();
@@ -2268,7 +2268,7 @@ int strata::gemma4::run(int argc, char** argv) {
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-gemma4: --model is required\n"); return 2; }
-    if (chunk <= kGemmT || chunk > 4096 || ctx < 1024) { std::fprintf(stderr, "strata-gemma4: bad --chunk (9 .. 4096) / --max-context (>= 1024)\n"); return 2; }
+    if ((chunk != 0 && chunk <= kGemmT) || chunk > 4096 || ctx < 1024) { std::fprintf(stderr, "strata-gemma4: bad --chunk (9 .. 4096) / --max-context (>= 1024)\n"); return 2; }
     const int n_sess = std::max(1, batch);
     Model m;
     const auto t0 = Clock::now();
@@ -2280,11 +2280,26 @@ int strata::gemma4::run(int argc, char** argv) {
         return 1;
     }
     if (info) {
-        print_info(m, model, ctx, chunk, n_sess, kvq != 0);
+        print_info(m, model, ctx, chunk > 0 ? chunk : 2048, n_sess, kvq != 0);
         return 0;
     }
     std::fprintf(stderr, "strata-gemma4: %s: %zu tensors mapped, %.2f GiB on the GPU in %.1f s\n", model.c_str(), m.n_tensors,
                  gib(m.dev_bytes), ms_since(t0) / 1000.0);
+    if (chunk == 0) {
+        // auto: the largest prompt chunk of 2048 / 1024 / 512 that leaves 0.3 GiB free beside every session's K / V.  Measured
+        // on a P100 (one 32K fp16 slot): the buffers take ~0.45 GiB at 512 and ~0.24 GiB more per 1024 tokens of chunk;
+        // a 16K prompt reads at ~330 / 393 / 496 tok/s at 512 / 1024 / 2048 (pp16384, docs/GEMMA4.md)
+        uint64_t g = 0, r = 0;
+        kv_bytes(m, ctx, g, r, kvq != 0);
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        const double GiB = (double) (1ull << 30), kv = (double) ((g + r) * (uint64_t) n_sess);
+        chunk = 512;
+        for (int c : {2048, 1024})
+            if (kv + 0.45 * GiB + (double) (c - 512) / 1024.0 * 0.24 * GiB + 0.3 * GiB <= (double) fr) { chunk = c; break; }
+        std::fprintf(stderr, "strata-gemma4: --chunk auto: %d (%.2f GiB free after the weights, K/V %.2f GiB)\n", chunk,
+                     (double) fr / GiB, kv / GiB);
+    }
     Engine E;
     E.use_graph = graph && dump_layers.empty();
     E.kvq = kvq;
