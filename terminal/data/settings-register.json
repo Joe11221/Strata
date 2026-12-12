@@ -6404,8 +6404,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "5634416e1f",
+   "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "prefill",
    "note": "[auto] documented for users (docs/COMMUNITY_BENCHMARKS.md:65), 6 more",
@@ -11989,6 +11989,607 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_G4_ATT_F32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2838,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/GEMMA4_DECISIONS.md:18"
+   ],
+   "first_commit": "be6ae1ddc0",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "73282dce29",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; attention in fp32 for checks: 1 = P.V, 2 = Q.K, 3 = both (default 0, fp16 with fp32 accumulation).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_ATT_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1233,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c113a4befa",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "c113a4befa",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; the prompt attention scratch size in MiB (default: sized from the context and query slice).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_BENCH_REPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 3003,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 3003,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "34f9b10972",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "34f9b10972",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; repetitions of --bench-pp / --bench-tg (default 3).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_CAND_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2206,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3499953ad2",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "3499953ad2",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; on: compare the GPU's top-64 sampling candidates with a host top-64 of the full logits and log any difference (off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_CKPT_MARGIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2246,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0091e56e4f",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "0091e56e4f",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; the conversation checkpoint a prompt leaves, this many tokens before its end (default 16).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_DECODE_FLOOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2245,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3499953ad2",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "3499953ad2",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; the decode rate in tok/s each decoding slot keeps while another slot reads a long prompt (default 15; 0 = no floor, the read takes every window).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_HGEMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1337,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1337,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/GEMMA4_DECISIONS.md:34"
+   ],
+   "first_commit": "17f9e49eba",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "17f9e49eba",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: prompt GEMMs in fp16 with fp16 accumulation (faster on P100: pp16384 621 vs 505 tok/s; a precision change, the owner decides; default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_NO_REUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2306,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "374b94a763",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "ce4ee03195",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: every prompt is read afresh (no conversation reuse); prefix: only an exact extension of a session continues it (for slot = solo tests).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_PREFILL_TIMING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1475,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b62b330695",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "b62b330695",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; on: per-stage prompt timings on stderr (off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_READ_SLICE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2244,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3499953ad2",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "3499953ad2",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; tokens a long prompt reads between decode windows (default 512; 0 = read in one go).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_READ_WINDOWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2243,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0091e56e4f",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "0091e56e4f",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; the least decode windows between read slices (default 1, 0-64); the decode floor can ask for more.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_SGEMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1355,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1355,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5634416e1f",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "5634416e1f",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: prompt GEMMs in fp32 (a reference for checks; off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_SLICE_KEYS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1123,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1123,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1175021656",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "1175021656",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 0: prompt attention over the whole key range instead of each query slice's own window (default on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_SLIDE_Q",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1425,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1425,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1175021656",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "1175021656",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; query rows per slice in sliding-window prompt attention (default 256, at least 16).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_SPLIT_AT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2993,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5c9a42fdb6",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "5c9a42fdb6",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; --tokens checks: read the prompt in two parts split at these positions (a resume test).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_TOKEN_TIMES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 3033,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 3033,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7545d7f417",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "7545d7f417",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; a file: --bench-tg writes each token's time there.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_G4_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2229,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5c9a42fdb6",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "5c9a42fdb6",
+   "last_date": "2026-12-11",
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; on: each emitted token's top-2 log-probabilities on stderr (serve tests; off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_BV8",
    "backends": [
     "cuda-hip"
@@ -13056,8 +13657,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "9e98049775",
-   "last_date": "2026-12-04",
+   "last_commit": "2c4a22fedd",
+   "last_date": "2026-12-09",
    "status": "default",
    "owner": "prefill",
    "note": "the engine's own default on Linux CUDA (arch_defaults.cpp gdn_default_env_cuda, applied in generate.cpp; owner yes 2026-11-07; QUAL-GDN KL mean 0.0019): TC=1, CONVL2=2; the engine still gates the scan at run time; NAME=0 turns it off; a value you set is kept",
@@ -13338,6 +13939,41 @@
    "status": "default",
    "owner": "sycl/prefill",
    "note": "[reviewed] \"on by default there (Alchemist), =0 off\"; =1 on Battlemage was -3.5%. [docs/INTEL.md:257]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GEMMA4_EXPERT_PROFILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2857,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/GEMMA4_DECISIONS.md:38"
+   ],
+   "first_commit": "7545d7f417",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "7545d7f417",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "gemma4",
+   "note": "strata-gemma4 (opt-in build STRATA_BUILD_GEMMA4): an STRP expert profile that orders which experts stay in VRAM when not all fit; --expert-profile wins over it, and without either the engine uses gemma4-26b-a4b-expert-profile.strp beside the binary, else round robin (decision 28).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37661,7 +38297,7 @@
    "reads": [
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 757,
+     "line": 789,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37754,7 +38390,7 @@
    "reads": [
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 787,
+     "line": 819,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37788,7 +38424,7 @@
    "reads": [
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 756,
+     "line": 788,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51311,6 +51947,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 2455,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/program/generate.cpp",
      "line": 21382,
      "backend": "cuda-hip",
@@ -51349,8 +51991,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "0091e56e4f",
+   "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/DETAILS.md:566)",
@@ -56488,7 +57130,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
-     "line": 318,
+     "line": 320,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62082,8 +62724,8 @@
    "first_commit": "ba3f128c55",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "89fb25d6b3",
-   "last_date": "2026-12-08",
+   "last_commit": "9f2622842b",
+   "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] master switch of the architecture branch: =1 turns on the q4_arch_flag / q4_arch_int / sub_on switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp); unset = 0.2.29 behaviour",
@@ -62327,8 +62969,8 @@
    "first_commit": "e875091b8f",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "e875091b8f",
-   "last_date": "2026-12-08",
+   "last_commit": "9f2622842b",
+   "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy). 1 = precomputed trit LUT copied to shared, 2 = __constant__ lookup; 0 runs the 0.2.29 kernel instances (q4_moe.cu lut_mode)",
@@ -62773,7 +63415,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_model.hpp",
-     "line": 80,
+     "line": 85,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62806,7 +63448,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_model.hpp",
-     "line": 84,
+     "line": 89,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63567,8 +64209,8 @@
    "first_commit": "78c384e0ae",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": "9f2622842b",
+   "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (unified single-grid MoE prefill, CUDA sm_80+)",
@@ -64305,8 +64947,8 @@
    "first_commit": "ba3f128c55",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "ba3f128c55",
-   "last_date": "2026-12-08",
+   "last_commit": "a3362f0b6b",
+   "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
