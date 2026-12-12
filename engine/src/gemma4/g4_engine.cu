@@ -1753,7 +1753,8 @@ struct Engine {
         if (dev < 0 || dev >= n || dev == pr.dev_a) return "--peer-device " + std::to_string(dev) + ": not another CUDA device of this process";
         int ok = 0;
         CK(cudaDeviceCanAccessPeer(&ok, dev, pr.dev_a));
-        pr.p2p = ok != 0;   // (Phase 5: without it, B's rows reach A through staged peer copies; decode without graphs)
+        pr.p2p = ok != 0 && !std::getenv("STRATA_G4_NO_P2P");   // (Phase 5: without it, B's rows reach A through staged peer copies;
+                                                                // decode without graphs.  STRATA_G4_NO_P2P=1, tests: that path on any pair)
         pr.cc = device_cc(dev);
         pr.hgemm = card_switch("STRATA_G4_HGEMM", pr.cc);   // (B's own card)
         if (sgemm) return "--peer-device does not take STRATA_G4_SGEMM";
@@ -4182,7 +4183,8 @@ int strata::gemma4::run(int argc, char** argv) {
         int ok = 0;
         if (split_dev < 0 || split_dev >= n || split_dev == dev_a) { std::fprintf(stderr, "strata-gemma4: --split-device %d: not another CUDA device\n", split_dev); return 2; }
         CK(cudaDeviceCanAccessPeer(&ok, split_dev, dev_a));
-        E.p2p = ok != 0;   // (Phase 5: without peer access the hand-offs are staged copies; decode without graphs)
+        E.p2p = ok != 0 && !std::getenv("STRATA_G4_NO_P2P");   // (Phase 5: without peer access the hand-offs are staged copies;
+                                                               // decode without graphs.  STRATA_G4_NO_P2P=1, tests: that path)
         if (!E.p2p) E.use_graph = false;
         Engine::OnDev on(split_dev);
         if (E.p2p) {

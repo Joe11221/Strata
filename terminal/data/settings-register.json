@@ -11996,13 +11996,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3995,
+     "line": 4114,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4007,
+     "line": 4144,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12037,7 +12037,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1878,
+     "line": 1922,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12070,13 +12070,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4359,
+     "line": 4500,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4359,
+     "line": 4500,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12109,7 +12109,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3155,
+     "line": 3207,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12142,7 +12142,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3195,
+     "line": 3247,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12175,7 +12175,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3194,
+     "line": 3246,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12203,47 +12203,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_G4_HGEMM",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1996,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1996,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/GEMMA4_DECISIONS.md:34"
-   ],
-   "first_commit": "17f9e49eba",
-   "first_date": "2026-12-11",
-   "since": null,
-   "last_commit": "17f9e49eba",
-   "last_date": "2026-12-11",
-   "status": "research",
-   "owner": "gemma4",
-   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: prompt GEMMs in fp16 with fp16 accumulation (faster on P100: pp16384 621 vs 505 tok/s; a precision change, the owner decides; default off).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_G4_KV_RES_ANY",
    "backends": [
     "cuda-hip"
@@ -12251,7 +12210,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4006,
+     "line": 4143,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12277,6 +12236,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_G4_NO_P2P",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 1756,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/gemma4/g4_engine.cu",
+     "line": 4186,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "gemma4",
+   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: --peer-device / --layer-split take the path for cards without peer access (staged peer copies, decode without graphs) on any pair, for tests.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_G4_NO_REUSE",
    "backends": [
     "cuda-hip"
@@ -12284,7 +12282,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3309,
+     "line": 3361,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12317,7 +12315,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2156,
+     "line": 2200,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12350,7 +12348,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3193,
+     "line": 3245,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12383,7 +12381,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3192,
+     "line": 3244,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12409,45 +12407,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_G4_SGEMM",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2019,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2019,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "5634416e1f",
-   "first_date": "2026-12-11",
-   "since": null,
-   "last_commit": "e64df27ff9",
-   "last_date": "2026-12-12",
-   "status": "research",
-   "owner": "gemma4",
-   "note": "test switch of strata-gemma4 (Gemma 4 26B-A4B, opt-in build STRATA_BUILD_GEMMA4), not read by any other engine; 1: prompt GEMMs in fp32 (a reference for checks; off).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_G4_SLICE_KEYS",
    "backends": [
     "cuda-hip"
@@ -12455,13 +12414,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1172,
+     "line": 1197,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1172,
+     "line": 1197,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12494,13 +12453,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2098,
+     "line": 2142,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 2098,
+     "line": 2142,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12533,7 +12492,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4349,
+     "line": 4490,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12566,13 +12525,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1269,
+     "line": 1298,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 1269,
+     "line": 1298,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12605,13 +12564,13 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4389,
+     "line": 4530,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4389,
+     "line": 4530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12644,7 +12603,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3178,
+     "line": 3230,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14030,7 +13989,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 4084,
+     "line": 4225,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52029,7 +51988,7 @@
    "reads": [
     {
      "file": "engine/src/gemma4/g4_engine.cu",
-     "line": 3488,
+     "line": 3540,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
