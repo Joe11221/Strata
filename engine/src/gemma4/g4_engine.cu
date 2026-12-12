@@ -745,6 +745,12 @@ __global__ void k_acc_rows(float* moe, const float* rows, const int32_t* tok, co
     const float* src = rows + (size_t) r * n;
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = fmaf(wr, src[i], dst[i]);
 }
+/// n 32-bit words from src to dst (--peer-device: card B reading card A's memory inside a captured decode graph, where
+/// cudaMemcpyPeerAsync is refused).  grid ceil(n / 256), block 256.
+__global__ void k_copy_words(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
 __global__ void k_fill(float* x, float v, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = v;
@@ -1265,8 +1271,9 @@ struct Engine {
         OnDev on(pr.dev);
         const int N = m->N, FFE = m->FFE, Kx = m->Kx, n_ent = T * Kx;
         CK(cudaStreamWaitEvent(pr.st, pr.ev_a, 0));
-        CK(cudaMemcpyPeerAsync(pr.xq, pr.dev, xq2, pr.dev_a, K::native_q8_1_bytes(N, 1) * (size_t) T, pr.st));
-        CK(cudaMemcpyPeerAsync(pr.ids, pr.dev, ids, pr.dev_a, (size_t) n_ent * 4, pr.st));
+        const int64_t wq = (int64_t) (K::native_q8_1_bytes(N, 1) * (size_t) T / 4);   // (q8_1 rows: 36-byte blocks)
+        k_copy_words<<<grid1(wq), 256, 0, pr.st>>>(reinterpret_cast<const uint32_t*>(xq2), reinterpret_cast<uint32_t*>(pr.xq), wq);
+        k_copy_words<<<grid1(n_ent), 256, 0, pr.st>>>(reinterpret_cast<const uint32_t*>(ids), reinterpret_cast<uint32_t*>(pr.ids), n_ent);
         k_q4_ids<32><<<dim3((2 * FFE + 7) / 8, n_ent), 256, 0, pr.st>>>(pr.d_gu_p[(size_t) li], N, 2 * FFE, pr.ids, Kx, pr.xq, pr.gu);
         k_geglu_q8<<<grid1((int64_t) n_ent * (FFE / 32), 8), 256, 0, pr.st>>>(pr.gu, pr.gu + FFE, 2 * FFE, FFE, n_ent, pr.aq);
         k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, pr.st>>>(pr.d_dn_p[(size_t) li], FFE, N, pr.ids, 1, pr.aq, parts);
