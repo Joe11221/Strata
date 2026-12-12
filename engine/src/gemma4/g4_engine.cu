@@ -2715,7 +2715,7 @@ int strata::gemma4::run(int argc, char** argv) {
     int bench_rows = 0, vram_reserve_mib = 300;
     bool stop_eos = false;
     std::string expert_cache = "auto", expert_profile, token_times;
-    int adapt = 0, adapt_mib = 96, adapt_every = 64;
+    int adapt = -1, adapt_mib = 96, adapt_every = 64;   // --expert-adapt: -1 auto (decision 31), 0 off, 1 on
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
@@ -2743,7 +2743,13 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--stop-eos") stop_eos = true;
         else if (a == "--expert-cache") expert_cache = next();          // auto (default), N% of the experts, or N GiB of slots
         else if (a == "--expert-profile") expert_profile = next();      // STRP v1: the experts' VRAM order
-        else if (a == "--expert-adapt") { const std::string v = next(); adapt = v == "on" || v == "1"; }   // Phase 1b (off)
+        else if (a == "--expert-adapt") {   // on | off | auto (the default: on when experts are offloaded and RAM allows)
+            const std::string v = next();
+            if (v == "on" || v == "1") adapt = 1;
+            else if (v == "off" || v == "0") adapt = 0;
+            else if (v == "auto") adapt = -1;
+            else { std::fprintf(stderr, "strata-gemma4: --expert-adapt takes on, off or auto, not %s\n", v.c_str()); return 2; }
+        }
         else if (a == "--expert-adapt-mib") adapt_mib = std::max(4, std::atoi(next().c_str()));      // bytes a round (96 MiB)
         else if (a == "--expert-adapt-every") adapt_every = std::max(1, std::atoi(next().c_str()));  // decode rows a round (64)
         else if (a == "--vram-reserve-mib") vram_reserve_mib = std::max(0, std::atoi(next().c_str()));   // left free (300)   // --tokens-file: an answer ends at an end-of-generation id
@@ -2867,7 +2873,27 @@ int strata::gemma4::run(int argc, char** argv) {
             n_res = std::min(n_res, std::max(0, want));
         }
         const auto p0 = Clock::now();
-        const bool adapting = adapt && n_res < pairs;
+        // decision 31: auto = on when experts are offloaded and the host's available RAM (MemAvailable) holds every expert's
+        // pinned home plus 8 GiB; with every expert in VRAM it stays off and pins nothing; on / off always win
+        bool adapting = adapt == 1 && n_res < pairs;
+        if (adapt == -1 && n_res < pairs) {
+            const double need = (double) m.exp_bytes + 8.0 * (1ull << 30);
+            double avail = -1;
+#if !defined(_WIN32)
+            if (std::FILE* mi = std::fopen("/proc/meminfo", "r")) {
+                char key[64];
+                unsigned long long kb = 0;
+                char unit[16];
+                while (std::fscanf(mi, "%63s %llu %15s", key, &kb, unit) == 3)
+                    if (std::strcmp(key, "MemAvailable:") == 0) { avail = (double) kb * 1024.0; break; }
+                std::fclose(mi);
+            }
+#endif
+            adapting = avail >= need;
+            if (!adapting)
+                std::fprintf(stderr, "strata-gemma4: adaptive expert swaps off: needs %.1f GiB of free RAM, %s available\n",
+                             need / (1ull << 30), avail < 0 ? "unknown" : (std::to_string((int) (avail / (1ull << 30) * 10) / 10.0).substr(0, 5) + " GiB").c_str());
+        }
         const std::string pe = place_experts(m, n_res, rank, adapting);
         if (!pe.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", pe.c_str()); return 1; }
         if (m.exp_resident < pairs) {
