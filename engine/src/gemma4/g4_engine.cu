@@ -2198,17 +2198,19 @@ struct Engine {
     std::vector<int64_t> split_at;   // STRATA_G4_SPLIT_AT=a,b,..: chunk boundaries at these positions (tests: a fresh read
                                      // with a resumed read's boundaries must give its exact state)
     std::vector<float> dump_rows;
-    void head_rows(const float* hn, int n) {
+    void head_rows(const float* hn, int n) { head_rows_on(st, hn, n, xq, logits, pick, amv, ami); }
+    // (the same on any stream and buffers: --layer-split's slot groups run a group's head beside the other group's layers)
+    void head_rows_on(cudaStream_t s, const float* hn, int n, uint8_t* xqb, float* lg, int32_t* pk, float* av, int32_t* ai) {
         const int N = m->N;
-        quant(hn, N, n, xq);
+        K::native_quantize_q8_1(hn, xqb, N * n, 1, s);
         const size_t qb = K::native_q8_1_bytes(N, 1);
         for (int c0 = 0; c0 < n; c0 += 8) {
             const int nc = std::min(8, n - c0);
-            K::native_mmvq(m->embd_type, m->embd, xq + (size_t) c0 * qb, logits + (size_t) c0 * m->vocab, N, m->vocab, nc, st);
+            K::native_mmvq(m->embd_type, m->embd, xqb + (size_t) c0 * qb, lg + (size_t) c0 * m->vocab, N, m->vocab, nc, s);
         }
-        if (m->softcap > 0.f) k_softcap<<<grid1((int64_t) n * m->vocab), 256, 0, st>>>(logits, (int64_t) n * m->vocab, m->softcap);
-        k_argmax<<<dim3(kArgBlocks, n), 256, 0, st>>>(logits, m->vocab, pick, amv, ami, false);
-        k_argmax<<<dim3(1, n), 256, 0, st>>>(logits, kArgBlocks, pick, amv, ami, true);
+        if (m->softcap > 0.f) k_softcap<<<grid1((int64_t) n * m->vocab), 256, 0, s>>>(lg, (int64_t) n * m->vocab, m->softcap);
+        k_argmax<<<dim3(kArgBlocks, n), 256, 0, s>>>(lg, m->vocab, pk, av, ai, false);
+        k_argmax<<<dim3(1, n), 256, 0, s>>>(lg, kArgBlocks, pk, av, ai, true);
     }
 
     template <class F> void graph_run(cudaGraphExec_t& gx, F body) {
@@ -2398,6 +2400,102 @@ struct Engine {
             ss.pos += 1;
             if (rows[r].slot == cur) pos = ss.pos;
         }
+    }
+
+    // ---- --layer-split slot groups (Phase 4): two groups of decoding slots in flight, so card A reads one group's layers
+    // while card B reads the other's.  A group step: A's layers (main stream), B's copies / layers / final rows into the
+    // group's head buffer on A (B's stream), the head on A's second stream into the group's rows of logits / picks
+    // (rows g x 4 ..).  Eager (no graphs); every row is the batch path's, so the picks are step_rows' bit for bit.
+    struct Grp {
+        bool live = false;
+        int nb = 0;
+        Row rows[kGemmT / 2];
+        cudaEvent_t done = nullptr, back = nullptr;   // (A's: picks copied to the host; B's: final rows in hb)
+        float* hb = nullptr;
+        int32_t* hp = nullptr;                        // pinned: tok [0, 8), pos [8, 16), slot [16, 24), picks [24, 32)
+    } grp[2];
+    cudaStream_t hst = nullptr;
+    uint8_t* xq_h = nullptr;
+    float* amv_h = nullptr;
+    int32_t* ami_h = nullptr;
+    bool grp_pending_copy = false;   // B's copies of the last issued group not yet waited for by A's stream
+    int grp_oldest = 0;
+    void group_init() {
+        if (hst) return;
+        CK(cudaStreamCreateWithFlags(&hst, cudaStreamNonBlocking));
+        xq_h = dalloc<uint8_t>(K::native_q8_1_bytes(m->N, 1) * kGemmT);
+        amv_h = dalloc<float>((size_t) kGemmT * kArgBlocks);
+        ami_h = dalloc<int32_t>((size_t) kGemmT * kArgBlocks);
+        for (Grp& g : grp) {
+            CK(cudaEventCreateWithFlags(&g.done, cudaEventDisableTiming));
+            g.hb = dalloc<float>((size_t) (kGemmT / 2) * m->N);
+            CK(cudaMallocHost(&g.hp, 32 * 4));
+            OnDev on(next->dev);
+            CK(cudaEventCreateWithFlags(&g.back, cudaEventDisableTiming));
+        }
+    }
+    /// Issues group gi's step for rows (nb <= kGemmT / 2): nothing waits on the host.
+    void group_issue(int gi, const Row* rows, int nb) {
+        group_init();
+        stage_drain();
+        Grp& g = grp[gi];
+        Engine& b = *next;
+        const int N = m->N;
+        g.nb = nb;
+        for (int r = 0; r < nb; ++r) {
+            g.rows[r] = rows[r];
+            g.hp[r] = rows[r].tok;
+            g.hp[8 + r] = (int32_t) sess[(size_t) rows[r].slot].pos;
+            g.hp[16 + r] = rows[r].slot;
+        }
+        if (grp_pending_copy) CK(cudaStreamWaitEvent(st, b.ev_copied, 0));   // (A's rows / tables of the last group taken)
+        CK(cudaMemcpyAsync(tok, g.hp, (size_t) nb * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rpos, g.hp + 8, (size_t) nb * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, g.hp + 16, (size_t) nb * 4, cudaMemcpyHostToDevice, st));
+        rows_mode = true;
+        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, nb, N, x, st);
+        k_embed_post<<<nb, 256, 0, st>>>(x, sqrtf((float) N), m->layers[0].attn_norm, h, N, m->eps);
+        for (int l = l0; l < l1; ++l) layer(l, nb, 0, true, m->layers[(size_t) l + 1].attn_norm, h);
+        rows_mode = false;
+        CK(cudaEventRecord(ev_hand, st));
+        {
+            OnDev on(b.dev);
+            b.rows_mode = true;
+            b_copies(nb, true);
+            CK(cudaEventRecord(b.ev_copied, b.st));
+            b_layers(nb, 0, true);
+            b.rows_mode = false;
+            b_copy(b.hfin, g.hb, (int64_t) nb * N);
+            CK(cudaEventRecord(g.back, b.st));
+        }
+        grp_pending_copy = true;
+        const int r0 = gi * (kGemmT / 2);
+        CK(cudaStreamWaitEvent(hst, g.back, 0));
+        head_rows_on(hst, g.hb, nb, xq_h, logits + (size_t) r0 * m->vocab, pick + r0, amv_h + (size_t) r0 * kArgBlocks,
+                     ami_h + (size_t) r0 * kArgBlocks);
+        CK(cudaMemcpyAsync(g.hp + 24, pick + r0, (size_t) nb * 4, cudaMemcpyDeviceToHost, hst));
+        CK(cudaEventRecord(g.done, hst));
+        g.live = true;
+    }
+    /// Waits for group gi's picks (rows_pick[gi * kGemmT / 2 + r]); its slots advance one position.
+    void group_finish(int gi) {
+        Grp& g = grp[gi];
+        CK(cudaEventSynchronize(g.done));
+        for (int r = 0; r < g.nb; ++r) {
+            rows_pick[gi * (kGemmT / 2) + r] = g.hp[24 + r];
+            Sess& ss = sess[(size_t) g.rows[r].slot];
+            ss.pos += 1;
+            if (g.rows[r].slot == cur) pos = ss.pos;
+        }
+        g.live = false;
+    }
+    bool groups_live() const { return grp[0].live || grp[1].live; }
+    void groups_sync() {   // (after the groups: every stream idle, the copies waited for)
+        if (!hst) return;
+        CK(cudaStreamSynchronize(hst));
+        CK(cudaStreamSynchronize(st));
+        { OnDev on(next->dev); CK(cudaStreamSynchronize(next->st)); }
+        grp_pending_copy = false;
     }
 
     void warmup() {
@@ -2598,7 +2696,32 @@ struct Serve {
 
     /// One token of every active slot.
     double win_ms = 20.0;   // a decode window's time, a running average (the floor's arithmetic)
+    /// Slot b's step done (row `row` of the engine's logits / picks): its token picked, sent, and the slot ended or fed.
+    void emit_row(int b, int row) {
+        Slot& sl = slots[(size_t) b];
+        Engine::Sess& ss = E.sess[(size_t) b];
+        ss.live.push_back(sl.x);
+        int y;
+        if (sl.smp.needs_logits()) y = pick(row, sl.smp, sl.hist, sl.rng);
+        else y = E.rows_pick[row];
+        if (trace) { char tg[16]; std::snprintf(tg, sizeof tg, "BT%d", b); trace_tok(tg, row, y); }
+        std::printf("BT %d %d\n", b, y);
+        ++sl.produced;
+        sl.hist.push_back(y);
+        const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                          : ss.pos + 1 > E.ctx ? "length" : nullptr;
+        if (fin) {
+            std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+            sl.active = false;
+            ss.active = false;
+            --n_active;
+        } else {
+            sl.x = y;
+        }
+    }
     void window() {
+        if (group_mode()) { group_window(); return; }
+        drain_groups();
         poll_control();
         const auto w0 = Clock::now();
         struct WinTime { Serve& S; Clock::time_point t; ~WinTime() { S.win_ms = 0.8 * S.win_ms + 0.2 * ms_since(t); } } wt{*this, w0};
@@ -2607,30 +2730,59 @@ struct Serve {
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
         E.step_rows(rows.data(), (int) rows.size());
-        for (size_t r = 0; r < rows.size(); ++r) {
-            const int b = rows[r].slot;
-            Slot& sl = slots[(size_t) b];
-            Engine::Sess& ss = E.sess[(size_t) b];
-            ss.live.push_back(sl.x);
-            int y;
-            if (sl.smp.needs_logits()) y = pick((int) r, sl.smp, sl.hist, sl.rng);
-            else y = E.rows_pick[r];
-            if (trace) { char tg[16]; std::snprintf(tg, sizeof tg, "BT%d", b); trace_tok(tg, (int) r, y); }
-            std::printf("BT %d %d\n", b, y);
-            ++sl.produced;
-            sl.hist.push_back(y);
-            const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                              : ss.pos + 1 > E.ctx ? "length" : nullptr;
-            if (fin) {
-                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
-                sl.active = false;
-                ss.active = false;
-                --n_active;
-            } else {
-                sl.x = y;
+        for (size_t r = 0; r < rows.size(); ++r) emit_row(rows[r].slot, (int) r);
+        std::fflush(stdout);
+    }
+    // ---- --layer-split slot groups (Phase 4): while only decoding (no prompt being read), the decoding slots are two groups
+    // in flight on the two cards; a window finishes the older group (its tokens sent) and issues its next step at once.
+    // A request, a read or fewer than two decoders: the groups are finished first, then the one-step window as before.
+    // STRATA_G4_SPLIT_SYNC=1: never.
+    int grp_of[kGemmT] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    bool group_mode() const { return E.next && E.pipe && n_active >= 2 && E.slice == 0 && E.n_sess <= kGemmT; }
+    void group_done(int g) {
+        E.group_finish(g);
+        for (int r = 0; r < E.grp[g].nb; ++r) emit_row(E.grp[g].rows[r].slot, g * (kGemmT / 2) + r);
+        std::fflush(stdout);
+    }
+    void drain_groups() {
+        if (!E.next) return;
+        if (E.groups_live()) {
+            const int o = E.grp_oldest;
+            for (int g : {o, 1 - o})
+                if (E.grp[g].live) group_done(g);
+        }
+        E.groups_sync();
+        std::fill(std::begin(grp_of), std::end(grp_of), -1);
+    }
+    void group_issue(int g) {
+        Engine::Row rows[kGemmT / 2];
+        int nb = 0;
+        int other = 0;
+        for (int b = 0; b < E.n_sess; ++b) if (slots[(size_t) b].active && grp_of[b] == 1 - g) ++other;
+        for (int b = 0; b < E.n_sess && nb < kGemmT / 2; ++b) {
+            if (!slots[(size_t) b].active) { grp_of[b] = -1; continue; }
+            if (grp_of[b] == g || (grp_of[b] < 0 && (nb <= other || !E.grp[1 - g].live))) {
+                grp_of[b] = g;
+                rows[nb++] = {b, slots[(size_t) b].x};
             }
         }
-        std::fflush(stdout);
+        if (nb > 0) E.group_issue(g, rows, nb);
+    }
+    void group_window() {
+        poll_control();
+        if (!E.groups_live()) {   // both issued now; their tokens come in the next windows
+            int k = 0;
+            for (int b = 0; b < E.n_sess; ++b) grp_of[b] = slots[(size_t) b].active ? (k++ % 2) : -1;
+            group_issue(0);
+            group_issue(1);
+            E.grp_oldest = 0;
+            return;
+        }
+        int g = E.grp_oldest;
+        if (!E.grp[g].live) g = 1 - g;
+        group_done(g);
+        if (n_active > 0) group_issue(g);
+        E.grp_oldest = E.grp[1 - g].live ? 1 - g : g;
     }
 
     /// The length a request can resume session ss at: the whole held run when it is a prefix of the prompt (shorter
@@ -2673,6 +2825,7 @@ struct Serve {
     }
 
     void request(const std::string& line) {
+        drain_groups();   // (--layer-split slot groups: finished before the engine reads a prompt)
         const bool adm = line[0] == 'B';
         if (line.rfind("GENI ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
             std::printf("ERR this engine reads text only (no --vision)\n");
