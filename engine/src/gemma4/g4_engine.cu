@@ -2262,8 +2262,11 @@ struct Serve {
     }
 
     /// One token of every active slot.
+    double win_ms = 20.0;   // a decode window's time, a running average (the floor's arithmetic)
     void window() {
         poll_control();
+        const auto w0 = Clock::now();
+        struct WinTime { Serve& S; Clock::time_point t; ~WinTime() { S.win_ms = 0.8 * S.win_ms + 0.2 * ms_since(t); } } wt{*this, w0};
         std::vector<Engine::Row> rows;
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
@@ -2277,7 +2280,7 @@ struct Serve {
             int y;
             if (sl.smp.needs_logits()) y = pick((int) r, sl.smp, sl.hist, sl.rng);
             else y = E.rows_pick[r];
-            trace_tok("BT", (int) r, y);
+            if (trace) { char tg[16]; std::snprintf(tg, sizeof tg, "BT%d", b); trace_tok(tg, (int) r, y); }
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
             sl.hist.push_back(y);
@@ -2419,8 +2422,10 @@ struct Serve {
             std::fflush(stdout);
             if (n_active > 0 && done < fresh) {
                 poll_control();
-                // the decode floor: as many windows as the slice took, times the floor rate (at least read_windows)
-                const int want = floor > 0 ? (int) std::ceil(ms_since(t_slice) / 1000.0 * floor) : 0;
+                // the decode floor: windows so that the decoders average `floor` tokens a second over the slice and the windows
+                // together (W = floor x slice / (1 - floor x window)), the read keeping at least a quarter of the time
+                const double share = std::min(0.75, floor * win_ms / 1000.0);
+                const int want = floor > 0 ? (int) std::ceil(floor * ms_since(t_slice) / 1000.0 / (1.0 - share)) : 0;
                 const int nw = std::min(256, std::max(read_windows, want));
                 for (int w = 0; w < nw && n_active > 0; ++w) window();
             } else {
