@@ -3622,6 +3622,58 @@ int strata::gemma4::run(int argc, char** argv) {
             }
         }
     } at_exit{E, dump_profile};
+    if (bench_rows > 0 && E.next && E.pipe && bench_rows >= 2) {
+        // Phase 4, --layer-split: the slot groups - bench_rows sessions in two groups in flight (64-token prompts), 64 steps
+        // of each group; then the same rows as one batch (step_rows) for comparison
+        std::mt19937 rng(4321);
+        const int n = std::min(bench_rows, kGemmT);
+        std::vector<Engine::Row> rows((size_t) n);
+        for (int s = 0; s < n; ++s) {
+            std::vector<int32_t> pr(64);
+            for (auto& t : pr) t = (int32_t) (rng() % 200000u);
+            E.select(s);
+            E.reset();
+            E.process(pr.data(), (int64_t) pr.size(), [](int64_t) {});
+            rows[(size_t) s] = {s, E.greedy()};
+            E.sess[(size_t) s].pos = E.pos;
+        }
+        const int n0 = (n + 1) / 2, n1 = n - n0;
+        E.group_issue(0, rows.data(), n0);
+        E.group_issue(1, rows.data() + n0, n1);
+        int g = 0;
+        double t_wait = 0, t_issue = 0;
+        auto step = [&] {
+            const auto f0 = Clock::now();
+            E.group_finish(g);
+            t_wait += ms_since(f0);
+            Engine::Row* rg = rows.data() + (g == 0 ? 0 : n0);
+            for (int r = 0; r < E.grp[g].nb; ++r) rg[r].tok = E.rows_pick[g * (kGemmT / 2) + r];
+            const auto i0 = Clock::now();
+            E.group_issue(g, rg, E.grp[g].nb);
+            t_issue += ms_since(i0);
+            g = 1 - g;
+        };
+        for (int w = 0; w < 8; ++w) step();
+        t_wait = t_issue = 0;
+        const auto a0 = Clock::now();
+        for (int w = 0; w < 128; ++w) step();
+        const double ms = ms_since(a0);
+        std::printf("bench groups %d+%d rows: %.2f ms per group step, %.1f tok/s per row, %.1f tok/s in all\n", n0, n1, ms / 128.0,
+                    64.0 * 1000.0 / ms, 128.0 / 2.0 * n * 1000.0 / ms);
+        std::printf("bench groups: host %.2f ms waiting and %.2f ms issuing per group step\n", t_wait / 128.0, t_issue / 128.0);
+        E.group_finish(g);
+        E.group_finish(1 - g);
+        E.groups_sync();
+        CK(cudaStreamSynchronize(E.st));
+        const auto b0 = Clock::now();
+        for (int w = 0; w < 64; ++w) {
+            E.step_rows(rows.data(), n);
+            for (int s = 0; s < n; ++s) rows[(size_t) s].tok = E.rows_pick[s];
+        }
+        const double mb = ms_since(b0);
+        std::printf("bench rows %d (one batch): %.2f ms per window, %.1f tok/s per row\n", n, mb / 64.0, 64.0 * 1000.0 / mb);
+        return 0;
+    }
     if (bench_rows > 0) {
         // Phase 0: decode windows of nb = 1, 2, 4, 8 .. bench_rows sessions at once (one row each, the batch path), each session
         // after its own 64-token prompt; 64 windows per nb; then the single-session decode path for comparison
