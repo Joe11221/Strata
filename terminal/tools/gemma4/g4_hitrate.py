@@ -23,6 +23,7 @@ def main() -> int:
     ap.add_argument("--layers", type=int, default=30)
     ap.add_argument("--experts", type=int, default=128)
     ap.add_argument("--k", type=int, default=8)
+    ap.add_argument("--profile", default="", help="score this STRP ranking on every row of the log instead (held out)")
     a = ap.parse_args()
     L, E, K = a.layers, a.experts, a.k
     r = np.fromfile(a.log, dtype=np.int16).reshape(-1, L, K).astype(np.int64)
@@ -34,6 +35,21 @@ def main() -> int:
         raise SystemExit(f"{len(r)} logged rows, but the gen lines account for {sum(lens)}")
     owner = np.repeat(np.arange(len(lens)), lens)
     flat = r + (np.arange(L)[None, :, None] * E)          # (layer, expert) -> layer * E + expert
+    if a.profile:
+        import struct
+        raw = open(a.profile, "rb").read()
+        n = struct.unpack("<5I", raw[4:24])[4]
+        rank = [l * E + e for l, e in struct.iter_unpack("<2H", raw[24:24 + 4 * n])]
+        seen = set(rank)
+        rank += [i for i in range(L * E) if i not in seen]
+        score = np.bincount(flat.ravel(), minlength=L * E)
+        print(f"{a.profile} scored on {len(r)} decode rows of {len(lens)} answers")
+        print(f"{'resident':>9} {'hit rate':>9}")
+        for frac in (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0):
+            res = np.zeros(L * E, bool)
+            res[rank[:int(round(L * E * frac))]] = True
+            print(f"{100 * frac:8.0f}% {100 * score[res].sum() / score.sum():8.1f}%")
+        return 0
     def counts(mask):
         return np.bincount(flat[mask].ravel(), minlength=L * E)
     halves = [owner % 2 == 0, owner % 2 == 1]
