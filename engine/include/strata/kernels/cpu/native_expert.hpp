@@ -70,6 +70,12 @@ struct NativeFmt {
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
+#if defined(STRATA_NATIVE_GELU)
+    /// The gate's activation (builds with strata-gemma4 only, STRATA_BUILD_GEMMA4): 0 SiLU - every other engine, the
+    /// rows as they always were - or 1 GELU with the tanh approximation (Gemma 4: ggml_gelu's formula, in FP32):
+    /// ff = gelu(gate . a) * (up . a), on ggml-cpu's dot for the layer's format.
+    int act_fn = 0;
+#endif
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;
@@ -87,7 +93,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.
 int native_gu_mt_min(int gu_type);
-/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens.
+/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens (gelu with NativeFmt::act_fn 1).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1).

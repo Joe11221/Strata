@@ -410,8 +410,14 @@ private:
     ExpertJobMulti* mjobs_ = nullptr;
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
+#if defined(STRATA_NATIVE_GELU)
+    // (builds with strata-gemma4: its experts are 704 wide, wider than the compiled FF - every layer's n_ff fits 1024)
+    static constexpr int kSplitFF = FF > 1024 ? FF : 1024;
+#else
+    static constexpr int kSplitFF = FF;
+#endif
     struct SplitBufMulti {
-        alignas(64) float ff[MAXT][FF];
+        alignas(64) float ff[MAXT][kSplitFF];
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
     };

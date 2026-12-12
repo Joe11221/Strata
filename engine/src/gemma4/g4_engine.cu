@@ -28,6 +28,9 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/qwen35/sampling.hpp"
+#if defined(STRATA_G4_CPU_POOL)
+#include "strata/kernels/cpu/pool.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -751,6 +754,13 @@ __global__ void k_copy_words(const uint32_t* __restrict__ src, uint32_t* __restr
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
+/// --expert-pool: the CPU pool's rows into the decode batch's parts - entry e's row when miss[e] (the GPU skipped it).
+/// grid (n entries), block 256.
+__global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss, int n) {
+    const int e = blockIdx.x;
+    if (!miss[e]) return;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = cpu[(size_t) e * n + i];
+}
 __global__ void k_fill(float* x, float v, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = v;
@@ -875,6 +885,7 @@ struct Layer {
     const uint8_t* const* d_dn_p = nullptr;
     std::vector<uint8_t> resident;                         // per expert: 1 in VRAM
     std::vector<const uint8_t*> home;                      // --expert-adapt: every expert's pinned-RAM copy (device-readable)
+    std::vector<const uint8_t*> hblob;                     // every expert in pinned RAM, its host address (--expert-pool)
     std::vector<uint8_t*> slot;                            // ... and its VRAM slot, or null
     const uint8_t* d_res = nullptr;                        // the same on the device (hit counting)
 };
@@ -1290,6 +1301,128 @@ struct Engine {
         stg.th.join();
     }
     bool in_layers(int l) const { return l >= l0 && l < (l1 < 0 ? m->n_layer : l1); }
+#if defined(STRATA_G4_CPU_POOL)
+    // ---- Phase 1c, --expert-pool on (opt-in): the experts in pinned RAM are split between the CPU pool (ggml-cpu's dot,
+    // NativeFmt::act_fn 1 = GELU) and the GPU reading them from RAM (--pcie-frac F: that share, spread down the profile's
+    // ranking).  Decode: the routing and the experts' input go to the host (ev_route) while the GPU runs the dense FFN and
+    // its own experts; the host runs the pool on the CPU's entries, uploads their rows and merges them into `parts`, where
+    // the layer end sums every row as before.  Not bit-identical to the all-GPU run (the CPU's dot, Q8_0 activations and
+    // GELU in FP32 on the CPU): measured by top-1 and KL.  Decode is eager (host work in every layer).  Prompt chunks
+    // stream every expert on the GPU as before.
+    struct PoolState {
+        std::unique_ptr<strata::kernels::cpu::ExpertPool> pool;
+        strata::kernels::cpu::NativeFmt fmt;
+        std::vector<std::vector<uint8_t>> cpu;   // [layer][expert]: 1 = the CPU computes it
+        int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr;
+        float *h_h2 = nullptr, *out = nullptr, *d_out = nullptr;
+        uint8_t* acts = nullptr;
+        cudaEvent_t ev_route = nullptr;
+        std::vector<strata::kernels::cpu::ExpertJobMulti> jobs;
+        long long rows_cpu = 0, rows_ram = 0, calls = 0, seen_cpu = 0, seen_ram = 0, seen_calls = 0;
+        double ms = 0, ms_wait = 0, seen_ms = 0, seen_wait = 0;
+        int threads = 0, n_cpu = 0, n_ram = 0;
+    } pl;
+    bool pool_on() const { return pl.pool != nullptr; }
+    /// After the experts are placed: the pool (`threads` CPU threads in all, the host thread one of them) and the split of the
+    /// experts in pinned RAM (pcie_frac of them read by the GPU, the rest the CPU's, in `rank` order).  "" or the error.
+    std::string pool_init(int threads, double pcie_frac, const std::vector<std::pair<int, int>>& rank) {
+        namespace C = strata::kernels::cpu;
+        const int L = m->n_layer, E = m->E, N = m->N, FFE = m->FFE, Kx = m->Kx;
+        std::string err;
+        if (!C::native_experts_available()) return "--expert-pool: this build has no ggml-cpu expert rows";
+        if (!C::native_fmt(2, 2, N, FFE, pl.fmt, err)) return "--expert-pool: " + err;
+        pl.fmt.act_fn = 1;
+        const Layer& y0 = m->layers[0];
+        if (pl.fmt.up_off != y0.gu_bytes / 2 || pl.fmt.down_off != y0.gu_bytes || pl.fmt.bytes != y0.gu_bytes + y0.dn_bytes)
+            return "--expert-pool: the CPU rows' layout is not the placed experts' [gate | up | down]";
+        if ((size_t) N > C::kNativeActBytes / 34 * 32 || (size_t) FFE > C::kNativeHBytes / 34 * 32)
+            return "--expert-pool: this model's activations do not fit the pool's buffers";
+        pl.cpu.assign((size_t) L, std::vector<uint8_t>((size_t) E, 0));
+        int j = 0;
+        const double c = 1.0 - std::min(1.0, std::max(0.0, pcie_frac));   // the CPU's share
+        for (const auto& pr2 : rank) {
+            const Layer& y = m->layers[(size_t) pr2.first];
+            if (y.resident[(size_t) pr2.second] || !y.hblob[(size_t) pr2.second]) continue;
+            const bool on_cpu = std::floor((j + 1) * c) > std::floor(j * c);
+            ++j;
+            pl.cpu[(size_t) pr2.first][(size_t) pr2.second] = on_cpu ? 1 : 0;
+            (on_cpu ? pl.n_cpu : pl.n_ram) += 1;
+        }
+        // the decode tables: the CPU's experts null (the GPU kernels skip them); the prompt keeps reading them from RAM
+        for (int l = 0; l < L; ++l) {
+            Layer& y = const_cast<Layer&>(m->layers[(size_t) l]);
+            std::vector<const uint8_t*> g = y.gu_p, d = y.dn_p;
+            for (int e = 0; e < E; ++e)
+                if (pl.cpu[(size_t) l][(size_t) e]) g[(size_t) e] = d[(size_t) e] = nullptr;
+            CK(cudaMemcpy(const_cast<const uint8_t**>(y.d_gu_p), g.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(const_cast<const uint8_t**>(y.d_dn_p), d.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
+        }
+        const size_t ne = (size_t) kGemmT * Kx;
+        CK(cudaMallocHost(&pl.h_ids, ne * 4));
+        CK(cudaMallocHost(&pl.h_miss, ne * 4));
+        CK(cudaMallocHost(&pl.h_h2, (size_t) kGemmT * N * 4));
+        CK(cudaMallocHost(&pl.out, ne * N * 4));
+        pl.acts = static_cast<uint8_t*>(std::malloc((size_t) kGemmT * C::kNativeActBytes));
+        pl.d_out = dalloc<float>(ne * N);
+        pl.d_miss = dalloc<int32_t>(ne);
+        CK(cudaEventCreateWithFlags(&pl.ev_route, cudaEventDisableTiming));
+        pl.threads = std::max(1, threads);
+        pl.pool = std::make_unique<C::ExpertPool>(pl.threads - 1, true, true);
+        use_graph = false;   // (host work in every decode layer)
+        return {};
+    }
+    /// Decode, layer li, T rows, after the GPU's experts are queued: the CPU's entries on the pool, merged into parts.
+    void pool_layer(int li, int T) {
+        namespace C = strata::kernels::cpu;
+        const int N = m->N, Kx = m->Kx, n_ent = T * Kx;
+        const Layer& L = m->layers[(size_t) li];
+        const auto t0 = Clock::now();
+        CK(cudaEventSynchronize(pl.ev_route));   // the routing and the experts' input are on the host
+        pl.ms_wait += ms_since(t0);
+        pl.jobs.clear();
+        bool quantized[kGemmT] = {};
+        int open[256];
+        std::fill(std::begin(open), std::end(open), -1);
+        int n_cpu = 0;
+        const std::vector<uint8_t>& own = pl.cpu[(size_t) li];
+        for (int e = 0; e < n_ent; ++e) {
+            const int x = pl.h_ids[e];
+            const bool miss = own[(size_t) x] != 0;
+            pl.h_miss[e] = miss ? 1 : 0;
+            if (!miss) {
+                if (!L.resident[(size_t) x]) ++pl.rows_ram;
+                continue;
+            }
+            ++n_cpu;
+            const int t = e / Kx;
+            if (!quantized[t]) {
+                C::native_quant_act(pl.fmt, pl.h_h2 + (size_t) t * N, pl.acts + (size_t) t * C::kNativeActBytes);
+                quantized[t] = true;
+            }
+            int& o = open[x];
+            if (o < 0 || pl.jobs[(size_t) o].nt == C::MAXT) {
+                C::ExpertJobMulti jb;
+                jb.blob = L.hblob[(size_t) x];
+                pl.jobs.push_back(jb);
+                o = (int) pl.jobs.size() - 1;
+            }
+            C::ExpertJobMulti& jb = pl.jobs[(size_t) o];
+            jb.nact[jb.nt] = pl.acts + (size_t) t * C::kNativeActBytes;
+            jb.out[jb.nt] = pl.out + (size_t) e * N;
+            ++jb.nt;
+        }
+        if (!pl.jobs.empty()) pl.pool->run_split_multi_native(pl.fmt, pl.jobs.data(), (int) pl.jobs.size());
+        pl.rows_cpu += n_cpu;
+        ++pl.calls;
+        pl.ms += ms_since(t0);
+        if (n_cpu == 0) return;
+        CK(cudaMemcpyAsync(pl.d_out, pl.out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(pl.d_miss, pl.h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+        k_merge_cpu<<<n_ent, 256, 0, st>>>(parts, pl.d_out, pl.d_miss, N);
+    }
+#else
+    bool pool_on() const { return false; }
+#endif
     float* bst = nullptr;     // A: a prompt chunk's expert rows by sorted entry (B's copied in), then summed in expert order
     uint8_t* xq2 = nullptr;   // A: a decode step's expert inputs (quantized before the dense FFN, which B overlaps)
     bool peer_on() const { return pr.dev >= 0; }
@@ -1832,6 +1965,13 @@ struct Engine {
             CK(cudaEventRecord(pr.ev_a, st));
             peer_decode(li, T);
         }
+#if defined(STRATA_G4_CPU_POOL)
+        if (pool_on() && !big) {   // --expert-pool: the routing and the experts' input to the host, before the dense FFN
+            CK(cudaMemcpyAsync(pl.h_ids, ids, (size_t) T * Kx * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(pl.h_h2, h2, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaEventRecord(pl.ev_route, st));
+        }
+#endif
         // --peer-device, a prompt chunk: the experts sorted first, so B works beside A's dense FFN and A's experts
         int32_t off[256];
         auto sort_experts = [&] {
@@ -1926,6 +2066,9 @@ struct Engine {
             k_geglu_q8<<<grid1((int64_t) n_ent * (FFE / 32), 8), 256, 0, st>>>(gu, gu + FFE, 2 * FFE, FFE, n_ent, aq);
             k_q4_ids<8><<<dim3((N + 31) / 32, n_ent), 256, 0, st>>>(L.d_dn_p, FFE, N, ids, 1, aq, parts);
             if (peer) CK(cudaStreamWaitEvent(st, pr.ev_b, 0));   // B's rows are in parts
+#if defined(STRATA_G4_CPU_POOL)
+            if (pool_on()) pool_layer(li, T);   // the CPU's entries, merged into parts
+#endif
         }
         if (!big) tmark(kStDown);
         // (a prompt chunk: the experts' weighted sum is already in `moe`; the layer end takes it as one part of weight 1)
@@ -2139,7 +2282,22 @@ struct Engine {
         char b[160];
         std::snprintf(b, sizeof b, "expert hits %.1f%% (%llu of %llu decode picks; %.1f%% in all)", dn ? 100.0 * dh / dn : 0.0, dh, dn,
                       h[1] ? 100.0 * h[0] / h[1] : 0.0);
-        return b;
+        std::string out = b;
+#if defined(STRATA_G4_CPU_POOL)
+        if (pool_on()) {   // the misses: on the CPU pool / read by the GPU from RAM; the host's time per layer call
+            const long long rc = pl.rows_cpu - pl.seen_cpu, rg = pl.rows_ram - pl.seen_ram, nc = pl.calls - pl.seen_calls;
+            const double ms = pl.ms - pl.seen_ms, mw = pl.ms_wait - pl.seen_wait;
+            std::snprintf(b, sizeof b, "; misses: %lld rows on the CPU pool, %lld read from RAM by the GPU; pool %.2f ms a layer "
+                          "(%.2f of it waiting for the routing)", rc, rg, nc ? ms / nc : 0.0, nc ? mw / nc : 0.0);
+            out += b;
+            pl.seen_cpu = pl.rows_cpu;
+            pl.seen_ram = pl.rows_ram;
+            pl.seen_calls = pl.calls;
+            pl.seen_ms = pl.ms;
+            pl.seen_wait = pl.ms_wait;
+        }
+#endif
+        return out;
     }
     int16_t* d_rlog = nullptr;              // [kGemmT][n_layer][K]
     FILE* rlog = nullptr;
@@ -3088,6 +3246,7 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
         y.dn_p.assign((size_t) E, nullptr);
         y.home.assign((size_t) E, nullptr);
         y.slot.assign((size_t) E, nullptr);
+        y.hblob.assign((size_t) E, nullptr);
     }
     for (int i = 0; i < n_res; ++i) m.layers[(size_t) rank[(size_t) i].first].resident[(size_t) rank[(size_t) i].second] = 1;
     uint8_t* vram = nullptr;
@@ -3118,6 +3277,7 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
                 void* dp = nullptr;
                 CK(cudaHostGetDevicePointer(&dp, h, 0));
                 y.home[(size_t) e] = static_cast<const uint8_t*>(dp);
+                y.hblob[(size_t) e] = h;
             }
             if (y.resident[(size_t) e]) {
                 uint8_t* d = vram + iv++ * one;
@@ -3135,6 +3295,7 @@ std::string place_experts(Model& m, int n_res, const std::vector<std::pair<int, 
                 std::memcpy(h + y.gu_bytes, sd, y.dn_bytes);
                 void* dp = nullptr;
                 CK(cudaHostGetDevicePointer(&dp, h, 0));
+                y.hblob[(size_t) e] = h;
                 y.gu_p[(size_t) e] = static_cast<const uint8_t*>(dp);
                 y.dn_p[(size_t) e] = static_cast<const uint8_t*>(dp) + y.gu_bytes;
             }
@@ -3317,6 +3478,9 @@ int strata::gemma4::run(int argc, char** argv) {
     int peer_dev = -1;          // Phase 4, --peer-device B: a second card holds and computes the experts A does not
     double peer_split = -1.0;   // --peer-split fill (A first, B the rest) | F (B's share of the ranked experts, 0 < F < 1)
     int split_k = 0, split_dev = 1;   // Phase 4, --layer-split K [--split-device D]: layers [K, n_layer) on card D
+    bool pool_req = false;            // Phase 1c, --expert-pool on: the experts in RAM on the CPU pool (opt-in)
+    int pool_workers = 4;             // --pool-workers N: CPU threads in all (the host thread one of them)
+    double pcie_frac = 0.0;           // --pcie-frac F: that share of the experts in RAM read by the GPU instead
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, batch = 0, kvq = 0;
     bool serve_mode = false, graph = true, warm = true, info = false;
     for (int i = 1; i < argc; ++i) {
@@ -3355,6 +3519,14 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--expert-adapt-every") adapt_every = std::max(1, std::atoi(next().c_str()));  // decode rows a round (64)
         else if (a == "--peer-device") peer_dev = std::atoi(next().c_str());
         else if (a == "--layer-split") split_k = std::atoi(next().c_str());
+        else if (a == "--expert-pool") {
+            const std::string v = next();
+            if (v == "on" || v == "1") pool_req = true;
+            else if (v == "off" || v == "0") pool_req = false;
+            else { std::fprintf(stderr, "strata-gemma4: --expert-pool takes on or off, not %s\n", v.c_str()); return 2; }
+        }
+        else if (a == "--pool-workers") pool_workers = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--pcie-frac") pcie_frac = std::min(1.0, std::max(0.0, std::atof(next().c_str())));
         else if (a == "--split-device") split_dev = std::atoi(next().c_str());
         else if (a == "--peer-split") {
             const std::string v = next();
@@ -3445,6 +3617,15 @@ int strata::gemma4::run(int argc, char** argv) {
         return 2;
     }
     if (split_k > 0) E.l1 = split_k;
+    if (pool_req) {
+#if !defined(STRATA_G4_CPU_POOL)
+        std::fprintf(stderr, "strata-gemma4: --expert-pool: this build has no CPU expert pool (STRATA_NATIVE_EXPERTS)\n");
+        return 2;
+#endif
+        if (peer_dev >= 0 || split_k > 0) { std::fprintf(stderr, "strata-gemma4: --expert-pool is not for --peer-device / --layer-split\n"); return 2; }
+        if (adapt == 1) { std::fprintf(stderr, "strata-gemma4: --expert-pool does not take --expert-adapt on (the pool's experts are fixed)\n"); return 2; }
+        adapt = 0;
+    }
     E.init(m, ctx, chunk, n_sess);
     Model m1;   // --layer-split: card B's copy of the dense weights, its experts and its engine
     Engine E1;
@@ -3602,6 +3783,17 @@ int strata::gemma4::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-gemma4: --expert-adapt: every %d decode rows, decay %.2f, gain %.1f, up to %d MiB a round "
                          "(every expert's home in pinned RAM)\n", E.ad.every, E.ad.decay, E.ad.gain, adapt_mib);
         }
+#if defined(STRATA_G4_CPU_POOL)
+        if (pool_req && m.exp_resident == pairs) {
+            std::fprintf(stderr, "strata-gemma4: --expert-pool: every expert is in VRAM, the pool has nothing to do (not started)\n");
+        } else if (pool_req) {
+            const std::string pe2 = E.pool_init(pool_workers, pcie_frac, rank);
+            if (!pe2.empty()) { std::fprintf(stderr, "strata-gemma4: %s\n", pe2.c_str()); return 1; }
+            std::fprintf(stderr, "strata-gemma4: --expert-pool on: %d threads (the host one of them; %s), the experts in RAM: %d on the CPU "
+                         "pool (GELU rows, ggml-cpu's Q4_0 dot), %d read by the GPU (--pcie-frac %.2f); decode without graphs\n",
+                         E.pl.threads, E.pl.pool->placement_line().c_str(), E.pl.n_cpu, E.pl.n_ram, pcie_frac);
+        }
+#endif
         CK(cudaMemGetInfo(&fr, &tot));
         std::fprintf(stderr, "strata-gemma4: experts: %d of %d in VRAM (%.2f GiB), %d in pinned RAM (%.2f GiB), %s order, placed in "
                      "%.1f s; %.2f GiB free of %.2f\n", m.exp_resident, pairs, gib(m.exp_vram), pairs - m.exp_resident,

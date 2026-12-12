@@ -1684,6 +1684,12 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
+#if defined(STRATA_NATIVE_GELU)
+    if (f.n_ff > kSplitFF) {   // (the row buffers hold kSplitFF; a wider layer would write past them)
+        std::fprintf(stderr, "strata: CPU expert pool: a layer of n_ff %lld is wider than its row buffers (%d)\n", (long long) f.n_ff, kSplitFF);
+        std::abort();
+    }
+#endif
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {

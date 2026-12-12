@@ -12,6 +12,13 @@
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.78 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
+# strata-gemma4 (opt-in, OFF): its CPU expert pool needs GELU gate rows, so a build that has it gives the shared native expert
+# kernels an activation field (NativeFmt::act_fn, STRATA_NATIVE_GELU) - for every target, so the struct has one layout in the
+# whole build.  Off (the default), no flag is added and every object is what it was.  (Declared again where the engine is.)
+option(STRATA_BUILD_GEMMA4 "Build strata-gemma4: the Gemma 4 26B-A4B GGUF engine (CUDA, in development)" OFF)
+if(STRATA_BUILD_GEMMA4)
+  add_compile_definitions(STRATA_NATIVE_GELU=1)
+endif()
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml.cmake)          # which ggml: the vendored third_party/strata-ggml, or -DSTRATA_ORACLE_GGML_DIR (tests only)

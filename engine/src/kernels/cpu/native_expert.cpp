@@ -656,6 +656,36 @@ int native_gu_mt_min(int gu_type) {
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
+#if defined(STRATA_NATIVE_GELU)
+/// NativeFmt::act_fn 1 (strata-gemma4's CPU pool): ff[t][r] = gelu(s_gate g) * (s_up u), g and u ggml-cpu's one-token
+/// dot for the format, so a token's row is the same alone and in any group; GELU's tanh form in FP32 (ggml_gelu's
+/// formula, the GPU path's gelu_t).  The SiLU rows below are not reached.
+static void native_gu_rows_gelu(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                                int r0, int r1) {
+    const Tr dot = traits(f.gu_type);
+    const int n = (int) f.n_embd;
+    float sg = 1.f, su = 1.f;
+    if (f.tail_off) {
+        float tail[4];
+        std::memcpy(tail, blob + f.tail_off, sizeof tail);
+        sg = tail[0];
+        su = tail[1];
+    }
+    const float A = 0.044715f, S = 0.79788456080286535587989211986876f;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* gr = blob + (size_t) r * f.gu_row;
+        const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
+        for (int t = 0; t < nt; ++t) {
+            float g = 0.f, u = 0.f;
+            dot.dot(n, &g, gr, act[t]);
+            dot.dot(n, &u, ur, act[t]);
+            const float gs = g * sg, us = u * su;
+            ff[t][r] = 0.5f * gs * (1.0f + std::tanh(S * gs * (1.0f + A * gs * gs))) * us;
+        }
+    }
+}
+#endif
+
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
@@ -664,6 +694,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         strata::core::Q4sBlobHeader hdr{};
         std::memcpy(&hdr, blob, sizeof hdr);
         q4s_gu_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
+#if defined(STRATA_NATIVE_GELU)
+    if (f.act_fn == 1) {   // Gemma 4's GELU (tanh approximation): ggml-cpu's dot for the format, every token alike; no SiLU kernel below
+        native_gu_rows_gelu(f, blob, act, nt, ff, r0, r1);
         return;
     }
 #endif
