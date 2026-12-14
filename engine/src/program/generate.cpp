@@ -6064,8 +6064,13 @@ int main(int argc, char** argv) {
         }
         if (native_pack) skip.insert("token_embd.weight");
         // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
-        // quantizes them from the pack file), so their bf16 copy is not loaded
-        if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
+        // quantizes them from the pack file), so their bf16 copy is not loaded.  A layer split whose GGUF carries them as
+        // Q8_0 (Unsloth's UD-* files) does the same: each stage uploads its own layers' Q8_0 rows from the file, and its
+        // prompt path dequantizes them into that device's scratch (hc_bf16_view, the same round-to-nearest-even values as
+        // the pack's --compat-bf16 copy), so the copy would only hold the same numbers twice.  A split on a bf16 pack keeps
+        // its copy, as before.
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested() &&
+            (!multi_gpu || strata::core::NativeDense::gguf_carries_q8_hc(o.native_dense_gguf)))
             strata::core::NativeDense::add_hc_skip(o.pack, skip);
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
